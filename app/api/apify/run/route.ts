@@ -67,28 +67,17 @@ export async function POST(req: Request) {
   const from = body.from && DATE_RE.test(body.from) ? body.from : undefined
   const to = body.to && DATE_RE.test(body.to) ? body.to : undefined
 
-  // Siempre se registra la corrida (aunque no se hayan puesto fechas), para
-  // llevar un historial de extracciones y poder marcar qué propiedades
-  // vinieron de cuál. El webhook la lee (la más reciente) para etiquetar
-  // cada propiedad/solicitud con import_batch_id.
-  if (supabaseAdmin) {
-    const { error } = await supabaseAdmin
-      .from('import_requests')
-      .insert({ from_date: from ?? null, to_date: to ?? null })
-    if (error) console.error('No se pudo registrar la extracción:', error)
-  }
-
   const runInput = from ? { onlyPostsNewerThan: from, resultsLimit: 100 } : null
 
   const res = await fetch(
-    `https://api.apify.com/v2/actor-tasks/${taskId}/runs?token=${encodeURIComponent(apifyToken)}`,
+    `https://api.apify.com/v2/actor-tasks/${encodeURIComponent(taskId)}/runs`,
     runInput
       ? {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apifyToken}` },
           body: JSON.stringify(runInput),
         }
-      : { method: 'POST' },
+      : { method: 'POST', headers: { Authorization: `Bearer ${apifyToken}` } },
   )
 
   if (!res.ok) {
@@ -100,9 +89,22 @@ export async function POST(req: Request) {
   }
 
   const data = await res.json()
+  const runId = data?.data?.id as string | undefined
+
+  // Se registra la extracción manual ligada a SU corrida (apify_run_id):
+  // el webhook la busca por id para aplicar el recorte "Hasta" y etiquetar
+  // el lote. Antes se usaba "la más reciente de las últimas 2 h", lo que
+  // con corridas programadas recortaba/etiquetaba corridas ajenas.
+  if (supabaseAdmin && runId) {
+    const { error } = await supabaseAdmin
+      .from('import_requests')
+      .insert({ from_date: from ?? null, to_date: to ?? null, apify_run_id: runId })
+    if (error) console.error('No se pudo registrar la extracción:', error.message)
+  }
+
   return NextResponse.json({
     success: true,
     message: 'Extracción iniciada. Puede tardar uno o dos minutos en terminar.',
-    runId: data?.data?.id as string | undefined,
+    runId,
   })
 }

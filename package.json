@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "node --test tests/apify-sync.test.ts",
+    "test:sql": "bash tests/sql/run_sql_tests.sh"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",

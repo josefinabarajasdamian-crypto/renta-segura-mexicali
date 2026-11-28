@@ -5,6 +5,7 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
 const PROPERTY_IMAGES_BUCKET = 'property-images'
 
 export interface ApifyAttachment {
+  id?: string
   thumbnail?: string
   photo_image?: { uri?: string }
   image?: { uri?: string }
@@ -220,6 +221,7 @@ async function parseWithGemini(
   firstImage: FetchedImage | null,
   deadlineMs?: number,
   attempt = 1,
+  onRequest?: () => void,
 ): Promise<ParsedListing> {
   const parts: Array<{ text: string } | { inline_data: { mime_type: string; data: string } }> = [
     { text: `${EXTRACTION_PROMPT}\n\nTexto de la publicación:\n"""${post.text ?? ''}"""` },
@@ -231,11 +233,13 @@ async function parseWithGemini(
     })
   }
 
+  onRequest?.()
+  // La clave va en el header, no en la URL: las URLs terminan en logs.
   const response = await fetchWithTimeout(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [{ parts }],
         generationConfig: {
@@ -265,7 +269,7 @@ async function parseWithGemini(
         throw new Error('Se alcanzó el límite de solicitudes de Gemini, se reintentará después')
       }
       await sleep(waitMs)
-      return parseWithGemini(post, apiKey, firstImage, deadlineMs, attempt + 1)
+      return parseWithGemini(post, apiKey, firstImage, deadlineMs, attempt + 1, onRequest)
     }
     throw new Error(data?.error?.message || 'La API de Gemini rechazó la solicitud')
   }
@@ -305,20 +309,18 @@ async function mapWithConcurrency<T, R>(
   return results
 }
 
-export async function fetchApifyDatasetItems(datasetId: string, token: string): Promise<ApifyPost[]> {
-  const res = await fetch(
-    `https://api.apify.com/v2/datasets/${datasetId}/items?token=${encodeURIComponent(token)}`,
-  )
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '')
-    throw new Error(
-      `No se pudieron obtener los resultados del dataset de Apify (HTTP ${res.status}): ${detail.slice(0, 300)}`,
-    )
-  }
-  return res.json()
-}
+export type PostOutcome =
+  | { status: 'saved'; table: 'properties' | 'demands'; id: string | null }
+  | { status: 'updated'; table: 'properties' | 'demands'; id: string }
+  | { status: 'duplicate' | 'ignored' | 'deferred' | 'stale_target' }
+  | { status: 'error'; error: string }
+
+export type UpdateTarget = { table: 'properties' | 'demands'; id: string }
 
 export interface ProcessResult {
+  // Resultado por publicación (lo usa la cola incremental).
+  outcomes: Map<ApifyPost, PostOutcome>
+  geminiRequests: number
   saved: number
   duplicates: number
   ignored: number
@@ -338,10 +340,21 @@ export async function processApifyPosts(
   importBatchId: string | null,
   admin: SupabaseClient,
   geminiKey: string,
-  options: { deadlineMs?: number } = {},
+  options: {
+    deadlineMs?: number
+    updateTargets?: Map<ApifyPost, UpdateTarget>
+    // Lote (import_requests) por publicación; tiene prioridad sobre importBatchId.
+    batchIds?: Map<ApifyPost, string>
+  } = {},
 ): Promise<ProcessResult> {
-  const { deadlineMs } = options
+  const { deadlineMs, updateTargets, batchIds } = options
+  const batchFor = (post: ApifyPost) => batchIds?.get(post) ?? importBatchId
   const waitForGeminiSlot = createGeminiPacer(deadlineMs)
+  const outcomes = new Map<ApifyPost, PostOutcome>()
+  let geminiRequests = 0
+  const countGeminiRequest = () => {
+    geminiRequests++
+  }
 
   // Si el mismo dataset trae el post repetido varias veces (pasa con
   // Apify), procesarlos todos en paralelo es una carrera: el chequeo de
@@ -353,7 +366,10 @@ export async function processApifyPosts(
   const seenTexts = new Set<string>()
   posts = posts.filter((post) => {
     if (!post.text) return true
-    if (seenTexts.has(post.text)) return false
+    if (seenTexts.has(post.text)) {
+      outcomes.set(post, { status: 'duplicate' })
+      return false
+    }
     seenTexts.add(post.text)
     return true
   })
@@ -365,7 +381,10 @@ export async function processApifyPosts(
   const results = await mapWithConcurrency(
     posts,
     3,
-    async (post) => {
+    async (post): Promise<PostOutcome> => {
+      const updateTarget = updateTargets?.get(post)
+      if (updateTarget) return updateExistingFromPost(post, updateTarget, admin, geminiKey, waitForGeminiSlot, deadlineMs, countGeminiRequest)
+
       // Evita volver a importar el mismo post de Facebook si el scraper corre
       // otra vez sobre el mismo grupo (el texto del post es el identificador
       // más confiable que tenemos, ya que guardamos el texto tal cual en
@@ -375,7 +394,7 @@ export async function processApifyPosts(
           admin.from('properties').select('id').eq('description', post.text).limit(1).maybeSingle(),
           admin.from('demands').select('id').eq('message', post.text).limit(1).maybeSingle(),
         ])
-        if (dupProperty || dupDemand) return 'duplicate' as const
+        if (dupProperty || dupDemand) return { status: 'duplicate' }
       }
 
       const attachmentUrls = extractAttachmentUrls(post)
@@ -384,24 +403,24 @@ export async function processApifyPosts(
       // texto ni imagen no hay nada que extraer, y un post que solo habla
       // de venta (sin mencionar renta) casi seguro Gemini lo hubiera
       // marcado "ignore" de todos modos.
-      if (!post.text && attachmentUrls.length === 0) return 'ignored' as const
-      if (looksLikeSaleOnlyPost(post.text)) return 'ignored' as const
+      if (!post.text && attachmentUrls.length === 0) return { status: 'ignored' }
+      if (looksLikeSaleOnlyPost(post.text)) return { status: 'ignored' }
 
       const firstImage = attachmentUrls[0] ? await fetchImageBuffer(attachmentUrls[0]) : null
 
       const gotSlot = await waitForGeminiSlot()
-      if (!gotSlot) return 'deferred' as const
-      const parsed = await parseWithGemini(post, geminiKey, firstImage, deadlineMs)
+      if (!gotSlot) return { status: 'deferred' }
+      const parsed = await parseWithGemini(post, geminiKey, firstImage, deadlineMs, 1, countGeminiRequest)
 
       // Ventas, terrenos, traspasos, etc. — no es lo que este directorio
       // publica, así que ni siquiera se guarda como borrador.
-      if (parsed.ignore) return 'ignored' as const
+      if (parsed.ignore) return { status: 'ignored' }
 
       if (parsed.type === 'DEMAND') {
-        if (looksLikeSalePost(post.text)) return 'ignored' as const
+        if (looksLikeSalePost(post.text)) return { status: 'ignored' }
 
         const userName = getPostUserName(post)
-        const { error } = await admin.from('demands').insert({
+        const { data: inserted, error } = await admin.from('demands').insert({
           name: userName || 'Usuario de Facebook',
           anonymous: !userName,
           message: post.text || '',
@@ -413,14 +432,15 @@ export async function processApifyPosts(
           source_url: post.url || null,
           posted_at: post.time || null,
           source_group: post.groupTitle || null,
-          import_batch_id: importBatchId,
-        })
+          import_batch_id: batchFor(post),
+        }).select('id').maybeSingle()
         // 23505 = unique_violation: dos posts idénticos se procesaron al
         // mismo tiempo (concurrencia) y ya se guardó el otro primero.
         if (error) {
-          if (error.code === '23505') return 'duplicate' as const
+          if (error.code === '23505') return { status: 'duplicate' }
           throw error
         }
+        return { status: 'saved', table: 'demands', id: (inserted?.id as string | undefined) ?? null }
       } else {
         // Re-sube las fotos a nuestro propio bucket en vez de guardar los
         // links de Facebook (esos expiran a los pocos días).
@@ -433,7 +453,7 @@ export async function processApifyPosts(
           )
         ).filter((url): url is string => Boolean(url))
 
-        const { error } = await admin.from('properties').insert({
+        const { data: inserted, error } = await admin.from('properties').insert({
           title: parsed.title || 'Publicación importada de Facebook',
           price: cleanPropertyPrice(parsed.price),
           zone: parsed.zone || 'Mexicali',
@@ -453,15 +473,15 @@ export async function processApifyPosts(
           source_url: post.url || null,
           posted_at: post.time || null,
           source_group: post.groupTitle || null,
-          import_batch_id: importBatchId,
+          import_batch_id: batchFor(post),
           image_hash: firstImage ? hashImage(firstImage) : null,
-        })
+        }).select('id').maybeSingle()
         if (error) {
-          if (error.code === '23505') return 'duplicate' as const
+          if (error.code === '23505') return { status: 'duplicate' }
           throw error
         }
+        return { status: 'saved', table: 'properties', id: (inserted?.id as string | undefined) ?? null }
       }
-      return 'saved' as const
     },
     deadlineMs,
   )
@@ -471,21 +491,88 @@ export async function processApifyPosts(
   let ignored = 0
   let attempted = 0
   const errors: string[] = []
-  for (const result of results) {
-    if (!result) continue // no se alcanzó a intentar por el límite de tiempo
-    if (result.status === 'fulfilled' && result.value === 'deferred') continue // no le tocó turno de Gemini a tiempo, no cuenta como intento
-    attempted++
+  results.forEach((result, index) => {
+    const post = posts[index]
+    if (!result) {
+      outcomes.set(post, { status: 'deferred' }) // no se alcanzó a intentar por el límite de tiempo
+      return
+    }
     if (result.status === 'fulfilled') {
-      if (result.value === 'duplicate') duplicates++
-      else if (result.value === 'ignored') ignored++
+      outcomes.set(post, result.value)
+      if (result.value.status === 'deferred') return // no le tocó turno de Gemini a tiempo, no cuenta como intento
+      attempted++
+      if (result.value.status === 'duplicate') duplicates++
+      else if (result.value.status === 'ignored' || result.value.status === 'stale_target') ignored++
       else saved++
     } else {
-      console.error('Error procesando post de Apify:', result.reason)
-      errors.push(result.reason instanceof Error ? result.reason.message : 'Error desconocido')
+      attempted++
+      const message = errorToMessage(result.reason)
+      console.error('Error procesando post de Apify:', message)
+      errors.push(message)
+      outcomes.set(post, { status: 'error', error: message })
     }
-  }
+  })
 
-  return { saved, duplicates, ignored, errors, attempted }
+  return { outcomes, geminiRequests, saved, duplicates, ignored, errors, attempted }
+}
+
+function errorToMessage(reason: unknown): string {
+  if (reason instanceof Error) return reason.message
+  if (reason && typeof reason === 'object' && 'message' in reason) return String((reason as { message: unknown }).message)
+  return 'Error desconocido'
+}
+
+// Publicación ya importada cuyo texto cambió en Facebook. Solo se
+// actualiza si el registro sigue pendiente de revisión (needs_review =
+// true, también en el WHERE para que sea seguro ante carreras): lo que el
+// operador ya aprobó nunca se sobrescribe automáticamente.
+async function updateExistingFromPost(
+  post: ApifyPost,
+  target: UpdateTarget,
+  admin: SupabaseClient,
+  geminiKey: string,
+  waitForGeminiSlot: () => Promise<boolean>,
+  deadlineMs: number | undefined,
+  onRequest: () => void,
+): Promise<PostOutcome> {
+  const attachmentUrls = extractAttachmentUrls(post)
+  const firstImage = attachmentUrls[0] ? await fetchImageBuffer(attachmentUrls[0]) : null
+  if (!(await waitForGeminiSlot())) return { status: 'deferred' }
+  const parsed = await parseWithGemini(post, geminiKey, firstImage, deadlineMs, 1, onRequest)
+  if (parsed.ignore) return { status: 'ignored' }
+
+  const patch =
+    target.table === 'properties'
+      ? {
+          title: parsed.title || 'Publicación importada de Facebook',
+          price: cleanPropertyPrice(parsed.price),
+          zone: parsed.zone || 'Mexicali',
+          location: `${parsed.zone || 'Mexicali'}, Mexicali`,
+          whatsapp: (parsed.phone || '').replace(/\D/g, ''),
+          cooling_type: parsed.AC_type,
+          bedrooms: parsed.bedrooms,
+          bathrooms: parsed.bathrooms,
+          pets_policy: parsed.allowsPets ? 'Cualquier mascota' : 'No acepta',
+          description: post.text || null,
+        }
+      : {
+          message: post.text || '',
+          budget: parsed.price != null ? String(parsed.price) : null,
+          zone: parsed.zone || 'Mexicali',
+        }
+
+  const { data, error } = await admin
+    .from(target.table)
+    .update(patch)
+    .eq('id', target.id)
+    .eq('needs_review', true)
+    .select('id')
+  if (error) {
+    if (error.code === '23505') return { status: 'duplicate' }
+    throw error
+  }
+  if (!data || data.length === 0) return { status: 'stale_target' }
+  return { status: 'updated', table: target.table, id: target.id }
 }
 
 // Arma el texto que ve el admin en el dashboard/logs. Sin esto, los posts
@@ -505,45 +592,4 @@ export function summarizeProcessResult(result: ProcessResult, remaining = 0): st
   }
   if (remaining > 0) message += `. Quedan ${remaining} más — dale clic otra vez para seguir.`
   return message
-}
-
-// El actor de Apify solo soporta un límite inferior de fecha
-// (onlyPostsNewerThan). Si desde /dashboard/revision se pidió también un
-// límite superior, se guardó en import_requests al lanzar la corrida — lo
-// leemos aquí (el más reciente) para recortar los posts más nuevos que ese
-// día, y para etiquetar cada propiedad/solicitud con a qué extracción
-// pertenece.
-export async function resolveImportBatch(
-  admin: SupabaseClient,
-  posts: ApifyPost[],
-  options: { filterByToDate?: boolean } = {},
-): Promise<{ importBatchId: string | null; posts: ApifyPost[] }> {
-  const { filterByToDate = true } = options
-
-  const { data: recentRequest } = await admin
-    .from('import_requests')
-    .select('id, to_date, created_at')
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle()
-
-  const isRecent =
-    recentRequest?.created_at &&
-    Date.now() - new Date(recentRequest.created_at).getTime() < 2 * 60 * 60 * 1000
-
-  if (!isRecent) return { importBatchId: null, posts }
-
-  let filteredPosts = posts
-  // El recorte por "Hasta" solo tiene sentido en el webhook en vivo, donde
-  // la corrida que se está procesando es justo la que disparó esa misma
-  // solicitud (segundos antes). Al reprocesar una corrida ya vieja, la
-  // solicitud más reciente en import_requests puede ser de otro rango de
-  // fechas por completo y filtraría todo — ahí solo interesa etiquetar el
-  // lote, no recortar por fecha.
-  if (filterByToDate && recentRequest?.to_date) {
-    const cutoff = new Date(`${recentRequest.to_date}T23:59:59`).getTime()
-    filteredPosts = posts.filter((post) => !post.time || new Date(post.time).getTime() <= cutoff)
-  }
-
-  return { importBatchId: recentRequest?.id ?? null, posts: filteredPosts }
 }

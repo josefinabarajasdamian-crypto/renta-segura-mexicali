@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Toast, useToast } from '@/components/ui/toast'
+import { SyncMonitor } from '@/components/dashboard/sync-monitor'
 import {
   usePendingReview,
   useImportBatches,
@@ -380,10 +381,10 @@ export default function RevisionPage() {
     try {
       const res = await fetch('/api/apify/reprocess', { method: 'POST' })
       const data = await parseJsonResponse(res)
-      if (!res.ok) throw new Error((data?.error as string) || 'No se pudo reprocesar la última extracción')
-      toast.show((data.message as string) || 'Extracción reprocesada')
+      if (!res.ok) throw new Error((data?.error as string) || 'No se pudo procesar la cola')
+      toast.show((data.message as string) || 'Cola procesada')
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : 'No se pudo reprocesar la última extracción')
+      toast.show(err instanceof Error ? err.message : 'No se pudo procesar la cola')
     } finally {
       setReprocessing(false)
     }
@@ -517,14 +518,14 @@ export default function RevisionPage() {
             className="gap-1.5"
             disabled={reprocessing}
             onClick={handleReprocess}
-            title="Vuelve a procesar los posts de la última extracción sin volver a raspar Facebook (no gasta presupuesto de Apify)"
+            title="Clasifica las publicaciones ya extraídas que siguen en cola, sin volver a raspar Facebook (no gasta presupuesto de Apify)"
           >
             {reprocessing ? (
               <Loader2 className="size-3.5 animate-spin" />
             ) : (
               <RotateCcw className="size-3.5" />
             )}
-            Reprocesar última extracción
+            Procesar pendientes
           </Button>
         </div>
         {batchesWithPending.length > 0 && (
@@ -577,6 +578,7 @@ export default function RevisionPage() {
       </header>
 
       <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
+        <SyncMonitor />
         {error ? (
           <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-card py-12 text-center text-sm text-muted-foreground">
             <TriangleAlert className="size-5" />
