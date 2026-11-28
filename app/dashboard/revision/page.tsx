@@ -111,6 +111,18 @@ async function parseJsonResponse(res: Response): Promise<Record<string, unknown>
   }
 }
 
+// "TypeError: Failed to fetch" significa que la solicitud NO obtuvo
+// respuesta (red caída, bloqueador, sesión de Vercel/SSO, corte del
+// navegador), no un error del servidor: se explica en vez de mostrarlo crudo.
+function describeRequestError(err: unknown, fallback: string): string {
+  if (err instanceof TypeError && /failed to fetch|load failed|networkerror/i.test(err.message)) {
+    return typeof navigator !== 'undefined' && navigator.onLine === false
+      ? 'Sin conexión a internet: la solicitud no salió del dispositivo.'
+      : 'No hubo respuesta del servidor (conexión interrumpida o bloqueada). Revisa tu conexión o desactiva bloqueadores y reintenta.'
+  }
+  return err instanceof Error ? err.message : fallback
+}
+
 const inputClass =
   'h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-none ring-ring/40 placeholder:text-muted-foreground focus-visible:ring-2'
 
@@ -370,7 +382,7 @@ export default function RevisionPage() {
       if (!res.ok) throw new Error((data?.error as string) || 'No se pudo iniciar la extracción')
       toast.show((data.message as string) || 'Extracción iniciada')
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : 'No se pudo iniciar la extracción')
+      toast.show(describeRequestError(err, 'No se pudo iniciar la extracción'))
     } finally {
       setRunningExtraction(false)
     }
@@ -379,12 +391,22 @@ export default function RevisionPage() {
   async function handleReprocess() {
     setReprocessing(true)
     try {
-      const res = await fetch('/api/apify/reprocess', { method: 'POST' })
-      const data = await parseJsonResponse(res)
-      if (!res.ok) throw new Error((data?.error as string) || 'No se pudo procesar la cola')
-      toast.show((data.message as string) || 'Cola procesada')
+      // Hasta 8 tandas seguidas (~30 s c/u) mientras haya avance: vacía el
+      // rezago sin depender de nuevas extracciones de Apify.
+      let message = 'Cola procesada'
+      for (let round = 0; round < 8; round++) {
+        const res = await fetch('/api/apify/reprocess', { method: 'POST' })
+        const data = await parseJsonResponse(res)
+        if (!res.ok) throw new Error((data?.error as string) || 'No se pudo procesar la cola')
+        message = (data.message as string) || message
+        const backlog = Number(data.backlog_pending ?? data.backlog ?? 0)
+        const progressed = Number(data.posts_processed ?? 0) > 0
+        if (backlog === 0 || !progressed) break
+        toast.show(`Tanda ${round + 1}: ${message}`)
+      }
+      toast.show(message)
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : 'No se pudo procesar la cola')
+      toast.show(describeRequestError(err, 'No se pudo procesar la cola'))
     } finally {
       setReprocessing(false)
     }

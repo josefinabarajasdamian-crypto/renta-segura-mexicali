@@ -2,7 +2,8 @@
 -- Renta Segura — Extracción incremental de Apify (feature/apify-incremental-sync)
 -- Ejecutar UNA vez en: Supabase Dashboard → SQL Editor → New query.
 -- Idempotente: se puede volver a ejecutar sin efectos secundarios.
--- Reversión: supabase/migrations/20261128_apify_incremental_sync_rollback.sql
+-- Reversión NO destructiva: docs/operacion/respaldo-y-reversion.md
+-- (el script destructivo vive fuera de migrations/: supabase/manual/).
 --
 -- Todas las tablas nuevas tienen RLS activado y solo una política de
 -- LECTURA para el operador (admin_emails()). Escrituras: solo service_role
@@ -16,9 +17,38 @@
 -- solicitud manual de las últimas 2 h (y recortaba por su fecha "Hasta"):
 -- con corridas programadas eso descartaba publicaciones nuevas.
 -- ------------------------------------------------------------
+-- Cada solicitud se registra ANTES de lanzar la corrida (status
+-- 'launching') y se vincula después; si el webhook llega antes que el
+-- vínculo, resolve_import_request la reclama por su input exacto.
 alter table public.import_requests add column if not exists apify_run_id text;
+alter table public.import_requests add column if not exists kind text not null default 'manual';
+alter table public.import_requests add column if not exists status text not null default 'linked';
+alter table public.import_requests add column if not exists group_key text;
+alter table public.import_requests add column if not exists requested_input jsonb;
+alter table public.import_requests add column if not exists completed_at timestamptz;
+do $$ begin
+  alter table public.import_requests add constraint import_requests_kind_check check (kind in ('manual', 'recovery'));
+exception when duplicate_object then null; end $$;
+do $$ begin
+  alter table public.import_requests add constraint import_requests_status_check
+    check (status in ('launching', 'linked', 'failed', 'abandoned'));
+exception when duplicate_object then null; end $$;
 create unique index if not exists import_requests_apify_run_id_unique
   on public.import_requests (apify_run_id) where apify_run_id is not null;
+create index if not exists import_requests_launching_idx
+  on public.import_requests (created_at) where status = 'launching';
+create index if not exists import_requests_recovery_idx
+  on public.import_requests (group_key, created_at desc) where kind = 'recovery';
+
+-- Idempotencia anuncio ↔ cola: si el proceso muere entre guardar la
+-- propiedad/solicitud y confirmar la cola, el reintento encuentra el
+-- registro por esta clave en vez de duplicarlo (y sin gastar Gemini).
+alter table public.properties add column if not exists source_post_key text;
+alter table public.demands add column if not exists source_post_key text;
+create unique index if not exists properties_source_post_key_unique
+  on public.properties (source_post_key) where source_post_key is not null;
+create unique index if not exists demands_source_post_key_unique
+  on public.demands (source_post_key) where source_post_key is not null;
 
 -- ------------------------------------------------------------
 -- 2. Historial de corridas (una fila por corrida de Apify; idempotencia
@@ -29,6 +59,7 @@ create table if not exists public.apify_sync_runs (
   apify_run_id text not null unique,
   event_type text,
   apify_status text,
+  run_kind text not null default 'scheduled' check (run_kind in ('scheduled', 'manual', 'recovery')),
   status text not null default 'running'
     check (status in ('running', 'succeeded', 'partial', 'failed', 'skipped')),
   started_at timestamptz not null default now(),
@@ -44,6 +75,13 @@ create table if not exists public.apify_sync_runs (
   posts_saved integer not null default 0,
   posts_failed integer not null default 0,
   gemini_requests integer not null default 0,
+  posts_claimed integer not null default 0,
+  posts_processed integer not null default 0,
+  posts_deferred integer not null default 0,
+  processing_ms integer not null default 0,
+  truncated_groups integer not null default 0,
+  recovery_launched integer not null default 0,
+  alerts text[] not null default '{}',
   backlog_pending integer,
   checkpoint_advanced boolean not null default false,
   processing_skipped_reason text,
@@ -61,6 +99,15 @@ create table if not exists public.fb_group_checkpoints (
   last_success_at timestamptz,
   newest_post_at timestamptz,
   newest_post_id text,
+  -- Checkpoint EFECTIVO: todo lo publicado hasta aquí ya se ingirió.
+  -- Solo avanza con una corrida completa (SUCCEEDED, sin tope de
+  -- resultsLimit) cuya ventana se solapa con él.
+  covered_until timestamptz,
+  needs_recovery boolean not null default false,
+  recovery_from timestamptz,
+  recovery_attempts integer not null default 0,
+  recovery_blocked boolean not null default false,
+  last_truncated_at timestamptz,
   status text not null default 'pending' check (status in ('pending', 'ok', 'error')),
   consecutive_errors integer not null default 0,
   last_error text,
@@ -101,7 +148,8 @@ create table if not exists public.fb_scraped_posts (
   first_seen_at timestamptz not null default now(),
   last_seen_at timestamptz not null default now(),
   content_changed_at timestamptz,
-  processed_at timestamptz
+  processed_at timestamptz,
+  raw_purged_at timestamptz
 );
 create unique index if not exists fb_scraped_posts_fb_post_id_unique
   on public.fb_scraped_posts (fb_post_id) where fb_post_id is not null;
@@ -269,7 +317,7 @@ drop function if exists public.claim_fb_scraped_posts(text, integer, integer);
 create or replace function public.claim_fb_scraped_posts(p_holder text, p_limit integer, p_stale_seconds integer)
 returns table (
   id uuid, raw jsonb, content_hash text, fingerprint text, is_update boolean,
-  target_table text, target_id uuid, attempts integer, group_key text, import_batch_id uuid
+  target_table text, target_id uuid, attempts integer, group_key text, import_batch_id uuid, dedup_key text
 )
 language plpgsql
 set search_path = public, pg_temp
@@ -287,7 +335,7 @@ begin
       for update skip locked
    )
   returning s.id, s.raw, s.content_hash, s.fingerprint, s.is_update,
-            s.target_table, s.target_id, s.attempts, s.group_key, s.import_batch_id;
+            s.target_table, s.target_id, s.attempts, s.group_key, s.import_batch_id, s.dedup_key;
 end;
 $$;
 
@@ -320,7 +368,10 @@ begin
     target_table = coalesce(r.target_table, s.target_table),
     target_id = coalesce(r.target_id, s.target_id),
     is_update = case
-      when s.content_hash = r.claimed_hash and r.result in ('saved', 'updated', 'ignored', 'duplicate', 'needs_manual_review') then false
+      -- Cambió mientras se procesaba y ya existe registro destino: la
+      -- versión nueva debe ACTUALIZARLO, no crear otro.
+      when s.content_hash is distinct from r.claimed_hash then (coalesce(r.target_id, s.target_id) is not null)
+      when r.result in ('saved', 'updated', 'ignored', 'duplicate', 'needs_manual_review') then false
       else s.is_update
     end,
     processed_at = case
@@ -339,7 +390,18 @@ begin
 end;
 $$;
 
--- Avanza el punto de control (monótono: nunca retrocede newest_post_at).
+-- Avanza el punto de control por grupo. Por cada grupo recibe:
+--   covered_from: inicio de la ventana de la corrida (null = sin límite)
+--   covered_to:   inicio de la corrida (lo que llegue después lo cubre la siguiente)
+--   truncated:    la corrida llegó a resultsLimit → la ventana NO quedó completa
+--   is_recovery:  corrida de recuperación
+-- Reglas:
+--   * newest_post_at es informativo y monótono.
+--   * covered_until (checkpoint efectivo) solo avanza si NO hubo tope y la
+--     ventana se solapa con él (tolerancia 2 min). Si hay hueco o tope, se
+--     marca needs_recovery desde covered_until y NO se avanza.
+--   * Primera vez: covered_until = covered_to (no se recupera historia
+--     anterior a la primera corrida).
 create or replace function public.advance_fb_group_checkpoints(p_run_id uuid, p_groups jsonb)
 returns integer
 language plpgsql
@@ -348,6 +410,7 @@ as $$
 declare
   n integer;
 begin
+  -- 1. Datos informativos (monótonos) y alta de grupos nuevos.
   insert into public.fb_group_checkpoints as c (
     group_key, group_url, group_title, last_success_at, newest_post_at, newest_post_id,
     status, consecutive_errors, last_error, last_run_id, updated_at
@@ -372,6 +435,110 @@ begin
     last_error = null,
     last_run_id = p_run_id,
     updated_at = now();
+
+  -- 2. Checkpoint efectivo. "Base" = covered_until o, si nunca hubo uno
+  -- completo, el inicio del hueco pendiente (recovery_from). La ventana de
+  -- la corrida "se solapa" si empieza antes de la base (+2 min de tolerancia).
+  update public.fb_group_checkpoints c set
+    covered_until = case
+      when g.truncated then c.covered_until
+      when (coalesce(c.covered_until, c.recovery_from) is null or g.covered_from is null or g.covered_from <= coalesce(c.covered_until, c.recovery_from) + interval '2 minutes') then greatest(c.covered_until, g.covered_to)
+      else c.covered_until
+    end,
+    needs_recovery = case
+      when g.truncated then true
+      when (coalesce(c.covered_until, c.recovery_from) is null or g.covered_from is null or g.covered_from <= coalesce(c.covered_until, c.recovery_from) + interval '2 minutes') then false
+      else true
+    end,
+    recovery_from = case
+      when g.truncated then coalesce(c.covered_until, c.recovery_from, g.covered_from)
+      when (coalesce(c.covered_until, c.recovery_from) is null or g.covered_from is null or g.covered_from <= coalesce(c.covered_until, c.recovery_from) + interval '2 minutes') then null
+      else coalesce(c.recovery_from, c.covered_until)
+    end,
+    recovery_attempts = case
+      when g.truncated and g.is_recovery then c.recovery_attempts + 1
+      when g.truncated then c.recovery_attempts
+      when (coalesce(c.covered_until, c.recovery_from) is null or g.covered_from is null or g.covered_from <= coalesce(c.covered_until, c.recovery_from) + interval '2 minutes') then 0
+      else c.recovery_attempts
+    end,
+    recovery_blocked = case
+      when not g.truncated and (coalesce(c.covered_until, c.recovery_from) is null or g.covered_from is null or g.covered_from <= coalesce(c.covered_until, c.recovery_from) + interval '2 minutes') then false
+      else c.recovery_blocked
+    end,
+    last_truncated_at = case when g.truncated then now() else c.last_truncated_at end
+  from jsonb_to_recordset(p_groups) as g (
+    group_key text, covered_from timestamptz, covered_to timestamptz, truncated boolean, is_recovery boolean
+  )
+  where c.group_key = g.group_key;
+  get diagnostics n = row_count;
+  return n;
+end;
+$$;
+
+-- Marca un grupo como bloqueado para recuperación automática (se agotaron
+-- los intentos con el tope de costo): requiere decisión manual.
+create or replace function public.block_fb_group_recovery(p_group_key text)
+returns void
+language sql
+set search_path = public, pg_temp
+as $$
+  update public.fb_group_checkpoints set recovery_blocked = true, updated_at = now() where group_key = p_group_key;
+$$;
+
+-- Vincula una corrida con su solicitud (manual o de recuperación). Si el
+-- webhook llega antes de que la ruta que lanzó la corrida guarde el
+-- apify_run_id, reclama la solicitud 'launching' cuyo input coincide
+-- exactamente y cuya hora de creación precede al inicio de la corrida.
+create or replace function public.resolve_import_request(
+  p_apify_run_id text, p_run_started_at timestamptz, p_newer_than text, p_group_urls text[]
+)
+returns table (id uuid, kind text, group_key text)
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_id uuid;
+begin
+  select r.id into v_id from public.import_requests r where r.apify_run_id = p_apify_run_id;
+  if v_id is null then
+    update public.import_requests r
+       set apify_run_id = p_apify_run_id, status = 'linked'
+     where r.id = (
+       select q.id from public.import_requests q
+        where q.status = 'launching' and q.apify_run_id is null
+          and q.created_at between p_run_started_at - interval '3 minutes' and p_run_started_at + interval '30 seconds'
+          and (q.requested_input ->> 'onlyPostsNewerThan') is not distinct from p_newer_than
+          and (q.kind = 'manual' or (q.requested_input -> 'startUrls' -> 0 ->> 'url') = any (p_group_urls))
+        order by q.created_at
+        limit 1
+        for update skip locked
+     )
+    returning r.id into v_id;
+  end if;
+  return query select r.id, r.kind, r.group_key from public.import_requests r where r.id = v_id;
+end;
+$$;
+
+-- Política de retención: borra el contenido crudo (texto, nombres,
+-- teléfonos, fotos) de publicaciones ya resueltas, conservando solo lo
+-- necesario para seguir deduplicando (dedup_key, fb_post_id, URL
+-- canónica, huella, content_hash, grupo, fechas y vínculo al registro).
+create or replace function public.purge_fb_scraped_posts_raw(p_older_than_days integer)
+returns integer
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  n integer;
+begin
+  if p_older_than_days < 7 then
+    raise exception 'p_older_than_days debe ser >= 7';
+  end if;
+  update public.fb_scraped_posts
+     set raw = '{}'::jsonb, author_id = null, last_error = null, raw_purged_at = now()
+   where raw_purged_at is null
+     and status in ('saved', 'updated', 'ignored', 'duplicate', 'error', 'needs_manual_review')
+     and coalesce(processed_at, last_seen_at) < now() - make_interval(days => p_older_than_days);
   get diagnostics n = row_count;
   return n;
 end;
@@ -434,6 +601,9 @@ begin
     'public.claim_fb_scraped_posts(text, integer, integer)',
     'public.complete_fb_scraped_posts(text, jsonb, integer)',
     'public.advance_fb_group_checkpoints(uuid, jsonb)',
+    'public.block_fb_group_recovery(text)',
+    'public.resolve_import_request(text, timestamptz, text, text[])',
+    'public.purge_fb_scraped_posts_raw(integer)',
     'public.fail_fb_group_checkpoints(uuid, text[], text)'
   ] loop
     execute format('revoke all on function %s from public', fn);

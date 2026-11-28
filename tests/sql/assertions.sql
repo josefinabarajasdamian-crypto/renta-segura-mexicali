@@ -107,8 +107,10 @@ begin
   -- contenido cambia mientras se procesa → no se cierra
   perform claim_fb_scraped_posts('H5', 10, 120);
   update fb_scraped_posts set content_hash = 'cambio-en-vuelo' where id = v_id;
-  perform complete_fb_scraped_posts('H5', jsonb_build_array(jsonb_build_object('id', v_id, 'claimed_hash', v_hash, 'result', 'saved')), 5);
-  perform pg_temp.check((select status from fb_scraped_posts where id = v_id) = 'pending', 'cambio en vuelo: vuelve a pending');
+  perform complete_fb_scraped_posts('H5', jsonb_build_array(jsonb_build_object('id', v_id, 'claimed_hash', v_hash, 'result', 'saved',
+    'target_table', 'properties', 'target_id', gen_random_uuid())), 5);
+  perform pg_temp.check((select status = 'pending' and is_update and target_id is not null from fb_scraped_posts where id = v_id),
+    'cambio en vuelo: vuelve a pending como ACTUALIZACIÓN del registro recién guardado');
 
   -- ejecución abandonada: 'processing' viejo se recupera
   perform claim_fb_scraped_posts('MUERTO', 10, 120);

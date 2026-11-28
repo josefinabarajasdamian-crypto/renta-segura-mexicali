@@ -497,5 +497,5 @@ create policy "tenant_reviews_insert_own" on public.tenant_reviews
 
 -- ============================================================
 -- Extracción incremental de Apify (cola, checkpoints, historial, lock):
--- ejecutar también supabase/migrations/20261128_apify_incremental_sync.sql
+-- ejecutar también supabase/migrations/20261128000000_apify_incremental_sync.sql
 -- ============================================================

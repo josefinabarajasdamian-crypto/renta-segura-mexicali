@@ -1,17 +1,21 @@
 // Pruebas del motor incremental (sin red ni node_modules).
-// Ejecutar: node --test tests/   (Node >= 22.18; type stripping nativo)
+// Ejecutar: pnpm test   (node --test, Node >= 22.18 con type stripping)
 // El store en memoria replica la semántica de las funciones SQL de
-// supabase/migrations/20261128_apify_incremental_sync.sql, que a su vez se
-// prueban contra Postgres real en tests/sql/run_sql_tests.sh.
+// supabase/migrations/20261128000000_apify_incremental_sync.sql, que a su
+// vez se prueban contra Postgres real en tests/sql/run_sql_tests.sh.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_RECOVERY_CONFIG,
   DEFAULT_SYNC_CONFIG,
   canonicalizeFacebookUrl,
   computeContentHash,
   computeFingerprint,
+  drainQueue,
   extractFacebookPostId,
+  parseNewerThan,
   runIncrementalSync,
+  toIngestRow,
   type ApifyRunInfo,
   type ApifySource,
   type ClaimedPost,
@@ -20,6 +24,8 @@ import {
   type IngestRow,
   type PostProcessor,
   type ProcessOutcome,
+  type RecoveryCandidate,
+  type RunInput,
   type RunStats,
   type ScrapedPost,
   type SyncConfig,
@@ -27,6 +33,8 @@ import {
 } from '../lib/apify-sync/core.ts'
 
 const tick = () => new Promise((r) => setImmediate(r))
+const MIN = 60_000
+const TOL = 2 * MIN
 
 // ------------------------------------------------------------------
 // Store en memoria (mismas reglas que el SQL)
@@ -42,16 +50,38 @@ interface Row extends IngestRow {
   target_table: 'properties' | 'demands' | null
   target_id: string | null
   duplicate_of: string | null
+  first_seen_at: number
+}
+interface Checkpoint extends GroupProgress {
+  status: string
+  errors: number
+  last_success: number | null
+  covered_until: string | null
+  needs_recovery: boolean
+  recovery_from: string | null
+  recovery_attempts: number
+  recovery_blocked: boolean
+}
+interface ImportReq {
+  id: string
+  kind: 'manual' | 'recovery'
+  status: string
+  group_key: string | null
+  input: Record<string, unknown>
+  apify_run_id: string | null
+  created: number
+  completed: boolean
 }
 
 class MemoryStore implements SyncStore {
   runs = new Map<string, { id: string; status: string; started: number; deliveries: number; stats?: RunStats }>()
   posts = new Map<string, Row>()
-  checkpoints = new Map<string, GroupProgress & { status: string; errors: number; last_success: number | null }>()
+  checkpoints = new Map<string, Checkpoint>()
+  requests: ImportReq[] = []
   lock: { holder: string; expires: number } | null = null
   targets = new Map<string, 'review' | 'approved'>()
-  importRequests = new Map<string, { id: string; toDate: string | null }>()
   failures: Partial<Record<keyof SyncStore, number>> = {}
+  onComplete?: () => void
   seq = 0
 
   private async maybeFail(op: keyof SyncStore) {
@@ -73,14 +103,30 @@ class MemoryStore implements SyncStore {
     }
     r.deliveries++
     if (r.status === 'succeeded' || r.status === 'skipped') return { runId: r.id, proceed: false, reason: 'already_processed' }
-    if (r.status === 'running' && Date.now() - r.started < 180_000) return { runId: r.id, proceed: false, reason: 'in_progress' }
+    if (r.status === 'running' && Date.now() - r.started < 3 * MIN) return { runId: r.id, proceed: false, reason: 'in_progress' }
     r.status = 'running'
     r.started = Date.now()
     return { runId: r.id, proceed: true, reason: 'retry' }
   }
-  async findImportRequest(apifyRunId: string) {
-    await this.maybeFail('findImportRequest')
-    return this.importRequests.get(apifyRunId) ?? null
+  async resolveImportRequest(apifyRunId: string, startedAt: string, newerThan: string | null, urls: string[]) {
+    await this.maybeFail('resolveImportRequest')
+    let r = this.requests.find((q) => q.apify_run_id === apifyRunId)
+    if (!r) {
+      const t = Date.parse(startedAt)
+      r = this.requests.find(
+        (q) =>
+          q.status === 'launching' && !q.apify_run_id &&
+          q.created >= t - 3 * MIN && q.created <= t + 30_000 &&
+          ((q.input.onlyPostsNewerThan as string | undefined) ?? null) === newerThan &&
+          (q.kind === 'manual' || urls.includes(((q.input.startUrls as Array<{ url: string }>) ?? [])[0]?.url)),
+      )
+      if (r) Object.assign(r, { apify_run_id: apifyRunId, status: 'linked' })
+    }
+    return r ? { id: r.id, kind: r.kind, groupKey: r.group_key } : null
+  }
+  async completeImportRequest(id: string) {
+    const r = this.requests.find((q) => q.id === id)
+    if (r) r.completed = true
   }
   async ingest(_runId: string, rows: IngestRow[]) {
     await this.maybeFail('ingest')
@@ -96,29 +142,16 @@ class MemoryStore implements SyncStore {
       const cur = this.posts.get(key)
       if (!cur) {
         this.posts.set(key, {
-          ...row,
-          dedup_key: key,
-          id: `p-${++this.seq}`,
-          status: 'pending',
-          is_update: false,
-          attempts: 0,
-          next_attempt_at: null,
-          claimed_by: null,
-          claimed_at: null,
-          target_table: null,
-          target_id: null,
-          duplicate_of: null,
+          ...row, dedup_key: key, id: `p-${++this.seq}`, status: 'pending', is_update: false, attempts: 0,
+          next_attempt_at: null, claimed_by: null, claimed_at: null, target_table: null, target_id: null,
+          duplicate_of: null, first_seen_at: Date.now(),
         })
         out.push({ dedup_key: key, action: 'new' })
       } else if (cur.content_hash !== row.content_hash) {
         Object.assign(cur, {
-          raw: row.raw,
-          fingerprint: row.fingerprint,
-          content_hash: row.content_hash,
-          is_update: cur.target_id != null,
-          status: cur.status === 'processing' ? 'processing' : 'pending',
-          attempts: 0,
-          next_attempt_at: null,
+          raw: row.raw, fingerprint: row.fingerprint, content_hash: row.content_hash,
+          is_update: cur.target_id != null, status: cur.status === 'processing' ? 'processing' : 'pending',
+          attempts: 0, next_attempt_at: null,
         })
         out.push({ dedup_key: key, action: 'updated' })
       } else out.push({ dedup_key: key, action: 'unchanged' })
@@ -128,25 +161,42 @@ class MemoryStore implements SyncStore {
   async advanceCheckpoints(_runId: string, groups: GroupProgress[]) {
     await this.maybeFail('advanceCheckpoints')
     for (const g of groups) {
-      const c = this.checkpoints.get(g.group_key)
+      let c = this.checkpoints.get(g.group_key)
       if (!c) {
-        this.checkpoints.set(g.group_key, { ...g, status: 'ok', errors: 0, last_success: Date.now() })
-        continue
+        c = { ...g, newest_post_at: null, newest_post_id: null, status: 'ok', errors: 0, last_success: null,
+          covered_until: null, needs_recovery: false, recovery_from: null, recovery_attempts: 0, recovery_blocked: false }
+        this.checkpoints.set(g.group_key, c)
       }
       if (g.newest_post_at && (!c.newest_post_at || g.newest_post_at > c.newest_post_at)) {
         c.newest_post_at = g.newest_post_at
         c.newest_post_id = g.newest_post_id
       }
+      c.group_url = g.group_url ?? c.group_url
       Object.assign(c, { status: 'ok', errors: 0, last_success: Date.now() })
+      const base = c.covered_until ?? c.recovery_from
+      const overlap = !base || !g.covered_from || Date.parse(g.covered_from) <= Date.parse(base) + TOL
+      if (g.truncated) {
+        c.recovery_from = c.covered_until ?? c.recovery_from ?? g.covered_from
+        c.needs_recovery = true
+        if (g.is_recovery) c.recovery_attempts++
+      } else if (overlap) {
+        c.covered_until = !c.covered_until || g.covered_to > c.covered_until ? g.covered_to : c.covered_until
+        Object.assign(c, { needs_recovery: false, recovery_from: null, recovery_attempts: 0, recovery_blocked: false })
+      } else {
+        c.recovery_from = c.recovery_from ?? c.covered_until
+        c.needs_recovery = true
+      }
     }
   }
   async failCheckpoints(_runId: string, keys: string[] | null) {
     await this.maybeFail('failCheckpoints')
-    const targets = keys ?? [...this.checkpoints.keys()]
-    for (const k of targets) {
-      const c =
-        this.checkpoints.get(k) ??
-        { group_key: k, group_url: null, group_title: null, newest_post_at: null, newest_post_id: null, status: 'pending', errors: 0, last_success: null }
+    for (const k of keys ?? [...this.checkpoints.keys()]) {
+      const c = this.checkpoints.get(k) ?? ({
+        group_key: k, group_url: null, group_title: null, newest_post_at: null, newest_post_id: null,
+        covered_from: null, covered_to: '', truncated: false, is_recovery: false, status: 'pending', errors: 0,
+        last_success: null, covered_until: null, needs_recovery: false, recovery_from: null, recovery_attempts: 0,
+        recovery_blocked: false,
+      } as Checkpoint)
       c.status = 'error'
       c.errors++
       this.checkpoints.set(k, c)
@@ -176,26 +226,23 @@ class MemoryStore implements SyncStore {
     for (const r of rows) Object.assign(r, { status: 'processing', claimed_by: holder, claimed_at: now })
     return rows.map(
       (r): ClaimedPost => ({
-        id: r.id,
-        raw: r.raw,
-        content_hash: r.content_hash,
-        fingerprint: r.fingerprint,
-        is_update: r.is_update,
-        target_table: r.target_table,
-        target_id: r.target_id,
-        attempts: r.attempts,
-        group_key: r.group_key,
-        import_batch_id: r.import_batch_id,
+        id: r.id, dedup_key: r.dedup_key, raw: r.raw, content_hash: r.content_hash, fingerprint: r.fingerprint,
+        is_update: r.is_update, target_table: r.target_table, target_id: r.target_id, attempts: r.attempts,
+        group_key: r.group_key, import_batch_id: r.import_batch_id,
       }),
     )
   }
   async complete(holder: string, results: Completion[], maxAttempts: number) {
+    this.onComplete?.()
     await this.maybeFail('complete')
     for (const res of results) {
       const r = [...this.posts.values()].find((p) => p.id === res.id)
       if (!r || r.claimed_by !== holder) continue
       const same = r.content_hash === res.claimed_hash
-      if (!same || res.result === 'deferred') r.status = 'pending'
+      if (!same) {
+        r.status = 'pending'
+        r.is_update = (res.target_id ?? r.target_id) != null
+      } else if (res.result === 'deferred') r.status = 'pending'
       else if (res.result === 'retry') {
         r.attempts++
         r.status = r.attempts >= maxAttempts ? 'error' : 'pending'
@@ -231,9 +278,14 @@ class MemoryStore implements SyncStore {
     }
     return m
   }
-  async countBacklog() {
+  async backlog() {
     await tick()
-    return [...this.posts.values()].filter((p) => p.status === 'pending' || p.status === 'processing').length
+    const pend = [...this.posts.values()].filter((p) => p.status === 'pending' || p.status === 'processing')
+    const oldest = pend.reduce<number | null>((m, p) => (m == null || p.first_seen_at < m ? p.first_seen_at : m), null)
+    return { count: pend.length, oldestAt: oldest == null ? null : new Date(oldest).toISOString() }
+  }
+  async countBacklog() {
+    return (await this.backlog()).count
   }
   async finishRun(runId: string, stats: RunStats) {
     await this.maybeFail('finishRun')
@@ -243,6 +295,45 @@ class MemoryStore implements SyncStore {
       r.stats = stats
     }
   }
+  async listRecoveryCandidates(): Promise<RecoveryCandidate[]> {
+    const active = new Set(this.activeRecoveries().map((r) => r.group_key))
+    return [...this.checkpoints.values()]
+      .filter((c) => c.needs_recovery && !c.recovery_blocked && !active.has(c.group_key))
+      .map((c) => ({ group_key: c.group_key, group_url: c.group_url, recovery_from: c.recovery_from, recovery_attempts: c.recovery_attempts }))
+  }
+  activeRecoveries() {
+    return this.requests.filter((r) => r.kind === 'recovery' && ['launching', 'linked'].includes(r.status) && !r.completed)
+  }
+  async recoveryUsage(sinceIso: string) {
+    const since = Date.parse(sinceIso)
+    return {
+      launchedSince: this.requests.filter((r) => r.kind === 'recovery' && r.status !== 'failed' && r.created >= since).length,
+      active: this.activeRecoveries().length,
+    }
+  }
+  async createLaunchRequest(kind: 'manual' | 'recovery', groupKey: string | null, input: Record<string, unknown>) {
+    const id = `req-${++this.seq}`
+    this.requests.push({ id, kind, status: 'launching', group_key: groupKey, input, apify_run_id: null, created: Date.now(), completed: false })
+    return id
+  }
+  async linkLaunchRequest(id: string, apifyRunId: string) {
+    const r = this.requests.find((q) => q.id === id)
+    if (r && !r.apify_run_id) Object.assign(r, { apify_run_id: apifyRunId, status: 'linked' })
+  }
+  async failLaunchRequest(id: string) {
+    const r = this.requests.find((q) => q.id === id)
+    if (r && !r.apify_run_id) r.status = 'failed'
+  }
+  async blockRecovery(groupKey: string) {
+    const c = this.checkpoints.get(groupKey)
+    if (c) c.recovery_blocked = true
+  }
+  async findStaleRuns(minutes: number, limit: number) {
+    return [...this.runs.entries()]
+      .filter(([, r]) => r.status === 'running' && r.started < Date.now() - minutes * MIN)
+      .slice(0, limit)
+      .map(([k]) => k)
+  }
   byFbId(id: string) {
     return [...this.posts.values()].find((p) => p.fb_post_id === id)
   }
@@ -251,12 +342,19 @@ class MemoryStore implements SyncStore {
 // ------------------------------------------------------------------
 // Apify y Gemini simulados
 // ------------------------------------------------------------------
+const GROUPS = ['https://www.facebook.com/groups/rentasmxl', 'https://www.facebook.com/groups/casasmxl']
+
 class FakeApify implements ApifySource {
-  runs = new Map<string, ApifyRunInfo & { items: ScrapedPost[] }>()
+  runs = new Map<string, ApifyRunInfo & { items: ScrapedPost[]; input: RunInput }>()
+  launched: Array<{ id: string; input: Record<string, unknown> }> = []
   getRunFailures = 0
   datasetCalls = 0
-  addRun(id: string, items: ScrapedPost[], status = 'SUCCEEDED') {
-    this.runs.set(id, { id, status, actorTaskId: 'task1', defaultDatasetId: `ds-${id}`, items })
+  addRun(id: string, items: ScrapedPost[], opts: { status?: string; startedAt?: string; input?: Partial<RunInput>; taskId?: string } = {}) {
+    this.runs.set(id, {
+      id, status: opts.status ?? 'SUCCEEDED', actorTaskId: opts.taskId ?? 'task1', defaultDatasetId: `ds-${id}`,
+      startedAt: opts.startedAt ?? new Date().toISOString(), items,
+      input: { startUrls: GROUPS, onlyPostsNewerThan: '30 minutes', resultsLimit: null, ...opts.input },
+    })
   }
   async getRun(id: string) {
     await tick()
@@ -273,24 +371,38 @@ class FakeApify implements ApifySource {
     this.datasetCalls++
     return [...this.runs.values()].find((r) => r.defaultDatasetId === datasetId)?.items ?? []
   }
-  async getRunGroupUrls() {
-    return ['https://www.facebook.com/groups/rentasmxl', 'https://www.facebook.com/groups/casasmxl']
+  async getRunInput(id: string) {
+    return (this.runs.get(id) as { input: RunInput }).input
+  }
+  async launchRun(input: Record<string, unknown>) {
+    const id = `rec-${this.launched.length + 1}`
+    this.launched.push({ id, input })
+    return { id }
   }
 }
 
 class FakeGemini implements PostProcessor {
   calls: string[] = []
   updates: string[] = []
+  saved = new Map<string, string>() // source_post_key → id (simula properties.source_post_key)
   failNext = 0
   maxPerRun = Infinity
   async process(
     posts: ScrapedPost[],
     updateTargets: Map<ScrapedPost, { table: 'properties' | 'demands'; id: string }>,
+    _batchIds: Map<ScrapedPost, string>,
+    _deadline: number,
+    sourceKeys: Map<ScrapedPost, string>,
   ) {
     const outcomes = new Map<ScrapedPost, ProcessOutcome>()
     let geminiRequests = 0
     for (const post of posts) {
       await tick()
+      const key = sourceKeys.get(post)
+      if (key && this.saved.has(key) && !updateTargets.has(post)) {
+        outcomes.set(post, { status: 'saved', table: 'properties', id: this.saved.get(key) as string })
+        continue
+      }
       if (geminiRequests >= this.maxPerRun) {
         outcomes.set(post, { status: 'deferred' })
         continue
@@ -306,7 +418,11 @@ class FakeGemini implements PostProcessor {
       if (target) {
         this.updates.push(post.legacyId ?? '?')
         outcomes.set(post, { status: 'updated', table: target.table, id: target.id })
-      } else outcomes.set(post, { status: 'saved', table: 'properties', id: `prop-${post.legacyId}` })
+      } else {
+        const id = `prop-${post.legacyId}`
+        if (key) this.saved.set(key, id)
+        outcomes.set(post, { status: 'saved', table: 'properties', id })
+      }
     }
     return { outcomes, geminiRequests }
   }
@@ -318,7 +434,7 @@ function post(id: string, opts: Partial<ScrapedPost> & { group?: string; minutes
     legacyId: id,
     url: `https://www.facebook.com/groups/${group}/posts/${id}/?__cft__[0]=tracking`,
     facebookUrl: `https://www.facebook.com/groups/${group}`,
-    time: new Date(Date.now() - (opts.minutesAgo ?? 5) * 60_000).toISOString(),
+    time: new Date(Date.now() - (opts.minutesAgo ?? 5) * MIN).toISOString(),
     text: opts.text ?? `Rento casa en colonia Nueva, 2 recámaras, minisplit, $8,500 al mes. Anuncio ${id}`,
     user: { id: opts.author ?? `user-${id}`, name: 'Juan' },
     groupTitle: group,
@@ -327,19 +443,26 @@ function post(id: string, opts: Partial<ScrapedPost> & { group?: string; minutes
   }
 }
 
-function setup() {
+function setup(overrides: Partial<SyncConfig> = {}) {
   const store = new MemoryStore()
   const apify = new FakeApify()
   const gemini = new FakeGemini()
   let n = 0
+  const config = (cfg: Partial<SyncConfig> = {}): SyncConfig => ({
+    ...DEFAULT_SYNC_CONFIG,
+    expectedTaskId: 'task1',
+    processingDeadlineMs: Date.now() + 30_000,
+    ...overrides,
+    ...cfg,
+  })
+  const deps = () => ({ store, apify, processor: gemini, holder: `h-${++n}` })
   const sync = (runId: string, cfg: Partial<SyncConfig> = {}) =>
-    runIncrementalSync(
-      { store, apify, processor: gemini, holder: `h-${runId}-${++n}` },
-      { apifyRunId: runId, eventType: 'ACTOR.RUN.SUCCEEDED' },
-      { ...DEFAULT_SYNC_CONFIG, expectedTaskId: 'task1', processingDeadlineMs: Date.now() + 30_000, ...cfg },
-    )
-  return { store, apify, gemini, sync }
+    runIncrementalSync(deps(), { apifyRunId: runId, eventType: 'ACTOR.RUN.SUCCEEDED' }, config(cfg))
+  const drain = (cfg: Partial<SyncConfig> = {}) => drainQueue(deps(), config(cfg))
+  return { store, apify, gemini, sync, drain }
 }
+
+const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString()
 
 // ------------------------------------------------------------------
 // Utilidades de identidad
@@ -540,7 +663,7 @@ test('9a. corrida de Apify fallida/expirada: guarda lo parcial, no avanza checkp
   const { store, apify, gemini, sync } = setup()
   apify.addRun('r0', [post('100', { minutesAgo: 60 })])
   await sync('r0')
-  apify.addRun('r1', [post('101')], 'TIMED-OUT')
+  apify.addRun('r1', [post('101')], { status: 'TIMED-OUT' })
   const res = await sync('r1')
   assert.equal(res.status, 'partial')
   assert.equal(res.checkpoint_advanced, false)
@@ -558,13 +681,16 @@ test('9b. error transitorio de la API de Apify: se reintenta', async () => {
   assert.equal(res.status, 'succeeded')
 })
 
-test('9c. corrida de otra Task: se rechaza sin reintentos', async () => {
-  const { apify, sync } = setup()
-  apify.addRun('r1', [post('101')])
-  ;(apify.runs.get('r1') as ApifyRunInfo).actorTaskId = 'ajena'
+test('9c. corrida de otra Task: se rechaza ANTES de escribir nada', async () => {
+  const { store, apify, gemini, sync } = setup()
+  apify.addRun('r1', [post('101')], { taskId: 'ajena' })
   const res = await sync('r1')
-  assert.equal(res.status, 'failed')
+  assert.equal(res.rejected, true)
   assert.equal(res.retryable, false)
+  assert.equal(store.runs.size, 0, 'no queda registro en el historial')
+  assert.equal(store.posts.size, 0, 'no se ingiere nada')
+  assert.equal(apify.datasetCalls, 0, 'ni siquiera se descarga el dataset')
+  assert.equal(gemini.calls.length, 0)
 })
 
 test('10. error de Gemini: queda en cola con espera progresiva y se recupera', async () => {
@@ -586,7 +712,7 @@ test('10. error de Gemini: queda en cola con espera progresiva y se recupera', a
 
 test('11. recuperación después de una extracción fallida: sin pérdidas ni duplicados', async () => {
   const { store, apify, gemini, sync } = setup()
-  apify.addRun('r1', [post('101'), post('102')], 'FAILED')
+  apify.addRun('r1', [post('101'), post('102')], { status: 'FAILED' })
   await sync('r1')
   apify.addRun('r2', [post('101'), post('102'), post('103')])
   const res = await sync('r2')
@@ -625,17 +751,282 @@ test('13. sin tiempo para Gemini: lo pendiente queda en cola y se drena en las s
   assert.equal(gemini.calls.length, 5)
 })
 
-test('extracción manual con fecha "Hasta": recorta solo esa corrida', async () => {
+test('extracción manual: etiqueta su lote y no descarta nada por fecha', async () => {
   const { store, apify, sync } = setup()
-  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10)
-  store.importRequests.set('manual', { id: 'batch-1', toDate: yesterday })
-  apify.addRun('manual', [post('101', { minutesAgo: 5 }), post('090', { minutesAgo: 60 * 48 })])
+  const reqId = await store.createLaunchRequest('manual', null, { onlyPostsNewerThan: '2026-11-20' })
+  await store.linkLaunchRequest(reqId, 'manual')
+  apify.addRun('manual', [post('101', { minutesAgo: 5 }), post('090', { minutesAgo: 60 * 48 })], {
+    input: { onlyPostsNewerThan: '2026-11-20' },
+  })
   const m = await sync('manual')
-  assert.equal(m.posts_discarded, 1)
-  assert.equal(store.byFbId('090')?.import_batch_id, 'batch-1')
-  // Una corrida programada posterior NO hereda ese recorte (bug anterior).
-  apify.addRun('sched', [post('101', { minutesAgo: 5 })])
-  const s = await sync('sched')
-  assert.equal(s.posts_new, 1)
-  assert.equal(s.posts_discarded, 0)
+  assert.equal(m.run_kind, 'manual')
+  assert.equal(m.posts_discarded, 0)
+  assert.equal(m.posts_new, 2)
+  assert.equal(store.byFbId('090')?.import_batch_id, reqId)
+  // Una corrida programada posterior no hereda nada de la manual.
+  apify.addRun('sched', [post('102', { minutesAgo: 5 })])
+  const s2 = await sync('sched')
+  assert.equal(s2.run_kind, 'scheduled')
+  assert.equal(store.byFbId('102')?.import_batch_id, null)
+})
+
+// ==================================================================
+// RS-002
+// ==================================================================
+
+test('RS002-1. ventana: parseo de onlyPostsNewerThan relativo, absoluto y desconocido', () => {
+  const start = '2026-11-28T12:00:00.000Z'
+  assert.equal(parseNewerThan('30 minutes', start), '2026-11-28T11:30:00.000Z')
+  assert.equal(parseNewerThan('1 hour', start), '2026-11-28T11:00:00.000Z')
+  assert.equal(parseNewerThan('2026-11-27', start), '2026-11-27T00:00:00.000Z')
+  assert.equal(parseNewerThan('2026-11-28T09:50:00', start), '2026-11-28T09:50:00.000Z') // sin zona = UTC
+  assert.equal(parseNewerThan(null, start), null)
+  assert.equal(parseNewerThan('ayer', start), undefined)
+})
+
+test('RS002-2. resultsLimit alcanzado: no avanza el checkpoint y se marca recuperación', async () => {
+  const { store, apify, sync } = setup()
+  apify.addRun('r0', [post('100')], { startedAt: iso(20 * MIN) })
+  await sync('r0')
+  const before = store.checkpoints.get('g:rentasmxl')?.covered_until
+  apify.addRun('r1', [post('101'), post('102'), post('103')], { startedAt: iso(5 * MIN), input: { resultsLimit: 3 } })
+  const res = await sync('r1')
+  assert.equal(res.truncated_groups, 2, 'con alcance "total" ambos grupos quedan incompletos')
+  assert.equal(res.checkpoint_advanced, false)
+  const cp = store.checkpoints.get('g:rentasmxl')
+  assert.equal(cp?.covered_until, before)
+  assert.equal(cp?.needs_recovery, true)
+  assert.ok(res.alerts.some((a) => a.includes('resultsLimit')))
+  assert.equal(store.posts.size, 4, 'lo extraído sí se guarda')
+})
+
+test('RS002-3. resultsLimit por grupo (per_url): solo el grupo que llegó al tope', async () => {
+  const { store, apify, sync } = setup({ resultsLimitScope: 'per_url' })
+  apify.addRun('r1', [post('101'), post('102'), post('201', { group: 'casasmxl' })], { input: { resultsLimit: 2 } })
+  const res = await sync('r1')
+  assert.equal(res.truncated_groups, 1)
+  assert.equal(store.checkpoints.get('g:rentasmxl')?.needs_recovery, true)
+  assert.equal(store.checkpoints.get('g:casasmxl')?.needs_recovery, false)
+})
+
+test('RS002-4. hueco entre corridas detectado; recuperación desactivada → solo alerta', async () => {
+  const { store, apify, sync } = setup()
+  apify.addRun('r1', [post('101', { minutesAgo: 200 })], { startedAt: iso(190 * MIN) })
+  await sync('r1')
+  const covered = store.checkpoints.get('g:rentasmxl')?.covered_until
+  apify.addRun('r2', [post('102')], { startedAt: iso(2 * MIN) }) // 3 h después, ventana 30 min
+  const res = await sync('r2')
+  const cp = store.checkpoints.get('g:rentasmxl')
+  assert.equal(cp?.needs_recovery, true)
+  assert.equal(cp?.covered_until, covered, 'el checkpoint efectivo no salta el hueco')
+  assert.equal(cp?.recovery_from, covered)
+  assert.equal(apify.launched.length, 0)
+  assert.ok(res.alerts.some((a) => a.includes('recuperación automática desactivada')))
+})
+
+test('RS002-5. recuperación activada: lanza corrida acotada y al terminar cierra el hueco', async () => {
+  const { store, apify, sync } = setup({ recovery: { ...DEFAULT_RECOVERY_CONFIG, enabled: true } })
+  apify.addRun('r1', [post('101', { minutesAgo: 200 })], { startedAt: iso(190 * MIN) })
+  await sync('r1')
+  const covered = store.checkpoints.get('g:rentasmxl')?.covered_until as string
+  apify.addRun('r2', [post('102')], { startedAt: iso(2 * MIN) })
+  const res = await sync('r2')
+  assert.equal(res.recovery_launched, 2, 'un hueco por grupo')
+  const launch = apify.launched.find((l) => (l.input.startUrls as Array<{ url: string }>)[0].url.endsWith('rentasmxl'))
+  assert.ok(launch)
+  assert.equal(launch?.input.resultsLimit, DEFAULT_RECOVERY_CONFIG.baseResultsLimit)
+  assert.equal(launch?.input.viewOption, 'CHRONOLOGICAL')
+  assert.equal(
+    launch?.input.onlyPostsNewerThan,
+    new Date(Date.parse(covered) - DEFAULT_RECOVERY_CONFIG.marginMinutes * MIN).toISOString().slice(0, 19),
+    'desde el checkpoint efectivo menos el margen',
+  )
+  // Llega el webhook de la recuperación (con el post que se había perdido).
+  apify.addRun(launch!.id, [post('150', { minutesAgo: 120 })], {
+    startedAt: new Date().toISOString(),
+    input: { startUrls: [GROUPS[0]], onlyPostsNewerThan: launch!.input.onlyPostsNewerThan as string, resultsLimit: 60 },
+  })
+  const rec = await sync(launch!.id)
+  assert.equal(rec.run_kind, 'recovery')
+  assert.ok(store.byFbId('150'), 'el post del hueco se recupera')
+  const cp = store.checkpoints.get('g:rentasmxl')
+  assert.equal(cp?.needs_recovery, false)
+  assert.ok((cp?.covered_until as string) > covered)
+  assert.equal(store.requests.find((r) => r.apify_run_id === launch!.id)?.completed, true)
+})
+
+test('RS002-6. límites de costo: tope diario de recuperaciones', async () => {
+  const { store, apify, sync } = setup({ recovery: { ...DEFAULT_RECOVERY_CONFIG, enabled: true, maxRunsPerDay: 1 } })
+  apify.addRun('r1', [], { startedAt: iso(190 * MIN) })
+  await sync('r1')
+  apify.addRun('r2', [], { startedAt: iso(2 * MIN) })
+  const res = await sync('r2')
+  assert.equal(res.recovery_launched, 1, 'dos grupos con hueco, pero solo 1 corrida permitida por día')
+  apify.addRun('r3', [], { startedAt: new Date().toISOString() })
+  const res3 = await sync('r3')
+  assert.equal(res3.recovery_launched, 0)
+  assert.ok(res3.alerts.some((a) => a.includes('Límite de recuperaciones')))
+  assert.equal(apify.launched.length, 1)
+  assert.equal(store.requests.filter((r) => r.kind === 'recovery').length, 1)
+})
+
+test('RS002-7. recuperación truncada: límite creciente con tope y bloqueo tras N intentos', async () => {
+  const rc = { ...DEFAULT_RECOVERY_CONFIG, enabled: true, maxRunsPerDay: 50, maxConcurrent: 5, maxAttempts: 3 }
+  const { store, apify, sync } = setup({ recovery: rc, resultsLimitScope: 'per_url' })
+  apify.addRun('r1', [], { startedAt: iso(190 * MIN), input: { startUrls: [GROUPS[0]] } })
+  await sync('r1')
+  apify.addRun('r2', [], { startedAt: iso(100 * MIN), input: { startUrls: [GROUPS[0]] } })
+  await sync('r2')
+  const limits: unknown[] = []
+  for (let i = 0; i < 4; i++) {
+    const launch = apify.launched[i]
+    if (!launch) break
+    limits.push(launch.input.resultsLimit)
+    const n = launch.input.resultsLimit as number
+    // Cada recuperación vuelve a llegar al tope (grupo muy activo).
+    apify.addRun(launch.id, Array.from({ length: n }, (_, k) => post(`${9000 + i * 1000 + k}`)), {
+      startedAt: new Date().toISOString(),
+      input: { startUrls: [GROUPS[0]], onlyPostsNewerThan: launch.input.onlyPostsNewerThan as string, resultsLimit: n },
+    })
+    await sync(launch.id)
+  }
+  assert.deepEqual(limits, [60, 120, 240], 'el límite crece x2 hasta el tope')
+  const cp = store.checkpoints.get('g:rentasmxl')
+  assert.equal(cp?.recovery_blocked, true, 'tras 3 intentos truncados queda bloqueado (decisión manual)')
+  assert.equal(apify.launched.length, 3)
+})
+
+test('RS002-8. hueco mayor a la antigüedad máxima: se bloquea sin gastar', async () => {
+  const { store, apify, sync } = setup({ recovery: { ...DEFAULT_RECOVERY_CONFIG, enabled: true, maxLookbackHours: 2 } })
+  apify.addRun('r1', [], { startedAt: iso(5 * 60 * MIN) })
+  await sync('r1')
+  apify.addRun('r2', [], { startedAt: iso(MIN) })
+  const res = await sync('r2')
+  assert.equal(apify.launched.length, 0)
+  assert.equal(store.checkpoints.get('g:rentasmxl')?.recovery_blocked, true)
+  assert.ok(res.alerts.some((a) => a.includes('hueco mayor')))
+})
+
+test('RS002-9. seguridad: sin APIFY_TASK_ID configurado no se procesa nada', async () => {
+  const { store, apify, sync } = setup()
+  apify.addRun('r1', [post('101')])
+  const res = await sync('r1', { expectedTaskId: '' })
+  assert.equal(res.rejected, true)
+  assert.equal(store.runs.size, 0)
+  assert.equal(apify.datasetCalls, 0)
+})
+
+test('RS002-10. seguridad: corrida sin actorTaskId (p. ej. ejecución directa del actor) se rechaza', async () => {
+  const { store, apify, sync } = setup()
+  apify.addRun('r1', [post('101')])
+  ;(apify.runs.get('r1') as ApifyRunInfo).actorTaskId = null
+  const res = await sync('r1')
+  assert.equal(res.rejected, true)
+  assert.equal(store.runs.size, 0)
+})
+
+test('RS002-11. carrera manual: el webhook llega ANTES de que se guarde el apify_run_id', async () => {
+  const { store, apify, sync } = setup()
+  const reqId = await store.createLaunchRequest('manual', null, { onlyPostsNewerThan: '2026-11-20' })
+  // La ruta lanzó la corrida pero aún no guardó el vínculo…
+  apify.addRun('m1', [post('101')], { input: { onlyPostsNewerThan: '2026-11-20' } })
+  const res = await sync('m1')
+  assert.equal(res.run_kind, 'manual', 'el webhook reclama la solicitud por su input exacto')
+  assert.equal(store.byFbId('101')?.import_batch_id, reqId)
+  // …y luego la ruta intenta vincular: no pisa nada.
+  await store.linkLaunchRequest(reqId, 'm1')
+  assert.equal(store.requests.filter((r) => r.apify_run_id === 'm1').length, 1)
+  // Una corrida programada simultánea con otro input no se confunde.
+  await store.createLaunchRequest('manual', null, { onlyPostsNewerThan: '2026-11-25' })
+  apify.addRun('s1', [post('102')])
+  assert.equal((await sync('s1')).run_kind, 'scheduled')
+})
+
+test('RS002-12. webhook interrumpido: la corrida abandonada se recupera sola', async () => {
+  const { store, apify, gemini, sync } = setup()
+  apify.addRun('dead', [post('101'), post('102')])
+  // La función murió justo después de registrar la corrida (timeout/crash).
+  await store.beginRun('dead')
+  store.runs.get('dead')!.started = Date.now() - 15 * MIN
+  apify.addRun('r2', [post('103')])
+  const res = await sync('r2')
+  assert.ok(res.alerts.some((a) => a.includes('dead')), 'se reporta la recuperación')
+  assert.ok(store.byFbId('101') && store.byFbId('102'), 'los posts de la corrida interrumpida entran a la cola')
+  assert.equal(store.runs.get('dead')?.status, 'succeeded')
+  assert.equal(new Set(gemini.calls).size, gemini.calls.length, 'sin clasificaciones repetidas')
+})
+
+test('RS002-13. "Procesar pendientes" también recupera corridas interrumpidas sin Apify nuevo', async () => {
+  const { store, apify, drain } = setup()
+  apify.addRun('dead', [post('101')])
+  await store.beginRun('dead')
+  store.runs.get('dead')!.started = Date.now() - 15 * MIN
+  const stats = await drain()
+  assert.ok(store.byFbId('101'))
+  assert.ok(stats.alerts.some((a) => a.includes('dead')))
+  assert.equal(apify.launched.length, 0, 'no lanza extracciones nuevas')
+})
+
+test('RS002-14. idempotencia: proceso muere entre guardar el anuncio y confirmar la cola', async () => {
+  const { store, apify, gemini, sync } = setup()
+  apify.addRun('r1', [post('101')])
+  store.failures.complete = 10 // guarda la propiedad pero no logra confirmar la cola
+  await sync('r1').catch(() => undefined)
+  assert.equal(gemini.saved.size, 1, 'la propiedad quedó guardada')
+  assert.equal(store.byFbId('101')?.status, 'processing', 'la cola quedó sin confirmar')
+  store.failures.complete = 0
+  store.byFbId('101')!.claimed_at = Date.now() - 10 * MIN // claim abandonado
+  apify.addRun('r2', [])
+  await sync('r2')
+  assert.equal(store.byFbId('101')?.status, 'saved')
+  assert.equal(store.byFbId('101')?.target_id, 'prop-101', 'se vincula al registro existente')
+  assert.equal(gemini.calls.length, 1, 'sin segunda llamada a Gemini ni registro duplicado')
+})
+
+test('RS002-15. modificación concurrente mientras se clasifica: termina como actualización', async () => {
+  const { store, apify, gemini, sync } = setup()
+  store.targets.set('prop-101', 'review')
+  apify.addRun('r1', [post('101')])
+  let injected = false
+  store.onComplete = () => {
+    if (injected) return
+    injected = true
+    // Otra corrida ingiere la versión editada justo antes de confirmar.
+    void store.ingest('x', [
+      { ...(store.byFbId('101') as Row), content_hash: 'v2', raw: post('101', { text: 'Precio nuevo $7,000 en colonia Nueva, 2 recámaras' }) },
+    ])
+  }
+  await sync('r1')
+  const row = store.byFbId('101')
+  assert.equal(row?.status, 'pending', 'no se cierra con la versión vieja')
+  assert.equal(row?.is_update, true, 'queda como actualización del registro recién creado')
+  apify.addRun('r2', [])
+  await sync('r2')
+  assert.deepEqual(gemini.updates, ['101'])
+  assert.equal(store.byFbId('101')?.status, 'updated')
+})
+
+test('RS002-16. capacidad de Gemini: métricas por corrida y alertas de cola', async () => {
+  const { apify, gemini, sync } = setup({ backlogAlertThreshold: 2 })
+  gemini.maxPerRun = 2
+  apify.addRun('r1', [post('101'), post('102'), post('103'), post('104'), post('105')])
+  const res = await sync('r1')
+  assert.equal(res.posts_new, 5, 'recibidas')
+  assert.equal(res.posts_claimed, 5)
+  assert.equal(res.posts_processed, 2, 'procesadas')
+  assert.equal(res.posts_deferred, 3)
+  assert.equal(res.gemini_requests, 2)
+  assert.ok(res.processing_ms >= 0)
+  assert.equal(res.backlog_pending, 3)
+  assert.ok(res.alerts.some((a) => a.includes('Cola con 3 pendientes')))
+})
+
+test('RS002-17. alerta por antigüedad del pendiente más antiguo', async () => {
+  const { store, apify, sync } = setup({ oldestPendingAlertMinutes: 30 })
+  apify.addRun('r1', [post('101')])
+  await store.ingest('x', [toIngestRow(post('099'))])
+  store.byFbId('099')!.first_seen_at = Date.now() - 3 * 60 * MIN
+  store.byFbId('099')!.next_attempt_at = Date.now() + 60 * MIN // en espera de reintento
+  const res = await sync('r1')
+  assert.ok(res.alerts.some((a) => a.includes('pendiente más antiguo')))
 })

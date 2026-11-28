@@ -3,12 +3,64 @@ import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin } from '@/lib/supabase-admin'
+import { resolveApifyTaskId } from '@/lib/apify-sync/adapters'
 
 // Supervisión de la extracción incremental (solo operador). Nunca devuelve
 // fb_scraped_posts.raw (datos personales): solo conteos y metadatos.
 export const dynamic = 'force-dynamic'
 
 const QUEUE_STATUSES = ['pending', 'processing', 'error', 'needs_manual_review'] as const
+const DAY_MS = 86_400_000
+
+interface RunRow {
+  id: string
+  apify_run_id: string
+  run_kind: string
+  apify_status: string | null
+  status: 'running' | 'succeeded' | 'partial' | 'failed' | 'skipped'
+  started_at: string
+  duration_ms: number | null
+  posts_extracted: number
+  posts_new: number
+  posts_duplicate: number
+  posts_updated: number
+  posts_saved: number
+  posts_processed: number
+  posts_deferred: number
+  gemini_requests: number
+  processing_ms: number
+  alerts: string[]
+}
+
+// Próxima ejecución del Schedule de Apify que corre nuestra Task (si existe).
+async function nextScheduledRun(): Promise<{ nextRunAt: string | null; enabled: boolean } | null> {
+  const token = process.env.APIFY_TOKEN
+  const taskIdOrName = process.env.APIFY_TASK_ID
+  if (!token || !taskIdOrName) return null
+  try {
+    const taskId = await resolveApifyTaskId(token, taskIdOrName)
+    const headers = { Authorization: `Bearer ${token}` }
+    const signal = AbortSignal.timeout(5_000)
+    const list = await fetch('https://api.apify.com/v2/schedules?limit=50', { headers, signal, cache: 'no-store' })
+    if (!list.ok) return null
+    const items = ((await list.json())?.data?.items ?? []) as Array<{ id: string }>
+    for (const item of items.slice(0, 10)) {
+      const res = await fetch(`https://api.apify.com/v2/schedules/${item.id}`, { headers, signal, cache: 'no-store' })
+      if (!res.ok) continue
+      const s = (await res.json())?.data as {
+        isEnabled?: boolean
+        nextRunAt?: string
+        actions?: Array<{ type?: string; actorTaskId?: string }>
+      }
+      if (s?.actions?.some((a) => a.actorTaskId === taskId)) {
+        return { nextRunAt: s.isEnabled ? (s.nextRunAt ?? null) : null, enabled: Boolean(s.isEnabled) }
+      }
+    }
+    return { nextRunAt: null, enabled: false }
+  } catch {
+    return null
+  }
+}
 
 export async function GET() {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
@@ -33,24 +85,47 @@ export async function GET() {
   if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado' }, { status: 403 })
 
   const admin = supabaseAdmin
-  const [runs, checkpoints, ...queueCounts] = await Promise.all([
+  const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
+  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, schedule, ...queueCounts] = await Promise.all([
     admin
       .from('apify_sync_runs')
       .select(
-        'id, apify_run_id, apify_status, status, started_at, finished_at, duration_ms, webhook_deliveries, groups_processed, posts_extracted, posts_new, posts_duplicate, posts_updated, posts_discarded, posts_saved, posts_failed, gemini_requests, backlog_pending, checkpoint_advanced, processing_skipped_reason, error_messages',
+        'id, apify_run_id, run_kind, apify_status, status, started_at, finished_at, duration_ms, webhook_deliveries, groups_processed, posts_extracted, posts_new, posts_duplicate, posts_updated, posts_discarded, posts_saved, posts_failed, posts_claimed, posts_processed, posts_deferred, processing_ms, gemini_requests, truncated_groups, recovery_launched, backlog_pending, checkpoint_advanced, processing_skipped_reason, alerts, error_messages',
       )
       .order('started_at', { ascending: false })
       .limit(30),
     admin
+      .from('apify_sync_runs')
+      .select('started_at, status, posts_extracted, posts_new, posts_duplicate, posts_updated, posts_saved, posts_processed, posts_deferred, gemini_requests, processing_ms')
+      .gte('started_at', since30d)
+      .order('started_at', { ascending: false })
+      .limit(5000),
+    admin
       .from('fb_group_checkpoints')
-      .select('group_key, group_url, group_title, last_success_at, newest_post_at, status, consecutive_errors, last_error')
+      .select(
+        'group_key, group_url, group_title, last_success_at, newest_post_at, covered_until, needs_recovery, recovery_from, recovery_attempts, recovery_blocked, status, consecutive_errors, last_error',
+      )
       .order('group_title', { ascending: true }),
+    admin
+      .from('fb_scraped_posts')
+      .select('first_seen_at')
+      .in('status', ['pending', 'processing'])
+      .order('first_seen_at', { ascending: true })
+      .limit(1)
+      .maybeSingle(),
+    admin
+      .from('import_requests')
+      .select('id', { count: 'exact', head: true })
+      .eq('kind', 'recovery')
+      .in('status', ['launching', 'linked'])
+      .is('completed_at', null),
+    nextScheduledRun(),
     ...QUEUE_STATUSES.map((status) =>
       admin.from('fb_scraped_posts').select('id', { count: 'exact', head: true }).eq('status', status),
     ),
   ])
 
-  const firstError = [runs, checkpoints, ...queueCounts].find((r) => r.error)?.error
+  const firstError = [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, ...queueCounts].find((r) => r.error)?.error
   if (firstError) {
     // Probablemente falta ejecutar la migración.
     return NextResponse.json(
@@ -59,6 +134,75 @@ export async function GET() {
     )
   }
 
-  const queue = Object.fromEntries(QUEUE_STATUSES.map((s, i) => [s, queueCounts[i].count ?? 0]))
-  return NextResponse.json({ runs: runs.data ?? [], checkpoints: checkpoints.data ?? [], queue })
+  const queue = Object.fromEntries(QUEUE_STATUSES.map((s, i) => [s, queueCounts[i].count ?? 0])) as Record<
+    (typeof QUEUE_STATUSES)[number],
+    number
+  >
+  const all = (monthRuns.data ?? []) as RunRow[]
+  const last24 = all.filter((r) => Date.now() - Date.parse(r.started_at) < DAY_MS)
+  const sum = (rows: RunRow[], k: keyof RunRow) => rows.reduce((acc, r) => acc + (Number(r[k]) || 0), 0)
+  const recent = (runs.data ?? []) as RunRow[]
+  const lastSuccess = recent.find((r) => r.status === 'succeeded') ?? null
+  const lastFailure = recent.find((r) => r.status === 'failed' || r.status === 'partial') ?? null
+
+  const pricePer1000 = Number(process.env.APIFY_PRICE_PER_1000_RESULTS) || 5
+  const extracted30d = sum(all, 'posts_extracted')
+  const processingSec = sum(last24, 'processing_ms') / 1000
+  const geminiReq24 = sum(last24, 'gemini_requests')
+  const oldestPendingAt = (oldestPending.data?.first_seen_at as string | undefined) ?? null
+  const cps = (checkpoints.data ?? []) as Array<{ needs_recovery: boolean; recovery_blocked: boolean; consecutive_errors: number }>
+
+  // Estado general
+  const backlogThreshold = Number(process.env.APIFY_BACKLOG_ALERT) || 100
+  const reasons: string[] = []
+  let health: 'ok' | 'atencion' | 'critico' | 'sin_datos' = recent.length === 0 ? 'sin_datos' : 'ok'
+  const escalate = (level: 'atencion' | 'critico', why: string) => {
+    reasons.push(why)
+    if (health === 'critico') return
+    health = level
+  }
+  if (recent.length > 0) {
+    const lastSuccessAge = lastSuccess ? Date.now() - Date.parse(lastSuccess.started_at) : Infinity
+    if (schedule?.enabled && lastSuccessAge > 2 * 3_600_000) escalate('critico', 'Más de 2 h sin una extracción exitosa con el Schedule activo')
+    if (recent.slice(0, 3).length === 3 && recent.slice(0, 3).every((r) => r.status === 'failed')) escalate('critico', 'Últimas 3 corridas fallidas')
+    if (cps.some((c) => c.recovery_blocked)) escalate('critico', 'Grupos bloqueados para recuperación automática')
+    if (cps.some((c) => c.needs_recovery)) escalate('atencion', 'Grupos con hueco pendiente de recuperar')
+    if (cps.some((c) => c.consecutive_errors > 0)) escalate('atencion', 'Grupos con errores consecutivos')
+    if (queue.pending + queue.processing > backlogThreshold) escalate('atencion', 'Cola por encima del umbral')
+    if (queue.error > 0) escalate('atencion', 'Publicaciones con error definitivo')
+    if (oldestPendingAt && Date.now() - Date.parse(oldestPendingAt) > 2 * 3_600_000) escalate('atencion', 'Pendientes con más de 2 h')
+  }
+
+  return NextResponse.json({
+    health,
+    healthReasons: reasons,
+    lastSuccessAt: lastSuccess?.started_at ?? null,
+    lastFailureAt: lastFailure?.started_at ?? null,
+    schedule, // null = no se pudo consultar Apify
+    last24h: {
+      runs: last24.length,
+      extracted: sum(last24, 'posts_extracted'),
+      received: sum(last24, 'posts_new') + sum(last24, 'posts_updated'),
+      processed: sum(last24, 'posts_processed'),
+      duplicatesAvoided: sum(last24, 'posts_duplicate'),
+      saved: sum(last24, 'posts_saved'),
+      geminiRequests: geminiReq24,
+      geminiPerRun: last24.length ? +(geminiReq24 / last24.length).toFixed(1) : 0,
+      geminiPerMinute: processingSec > 0 ? +((geminiReq24 / processingSec) * 60).toFixed(1) : 0,
+    },
+    apifyCost: {
+      pricePer1000,
+      extracted30d,
+      estimated30dUsd: +((extracted30d / 1000) * pricePer1000).toFixed(2),
+      // Proyección a 96 corridas/día con el promedio de resultados por corrida.
+      projectedMonthlyUsdAt15min: all.length
+        ? +(((sum(all, 'posts_extracted') / all.length) * 2880 * pricePer1000) / 1000).toFixed(2)
+        : null,
+    },
+    oldestPendingAt,
+    activeRecoveries: activeRecoveries.count ?? 0,
+    queue,
+    runs: recent,
+    checkpoints: checkpoints.data ?? [],
+  })
 }

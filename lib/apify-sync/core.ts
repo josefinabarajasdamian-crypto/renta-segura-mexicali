@@ -5,19 +5,21 @@
 // poder probar todo el flujo con `node --test` sin red ni node_modules.
 //
 // Flujo de una corrida (un webhook de Apify):
-//   1. beginRun: idempotencia por apify_run_id (webhooks repetidos).
-//   2. Se consulta la corrida en la API de Apify (estado autoritativo, no
-//      el del payload) y se descarga el dataset completo.
-//   3. Ingesta atómica en fb_scraped_posts: aquí se deduplica, ANTES de
-//      Gemini. Es barata y entra completa dentro del tiempo de la función.
-//   4. Punto de control: solo avanza si la corrida de Apify terminó en
-//      SUCCEEDED y la ingesta completa se confirmó. Si falló/expiró, los
-//      posts parciales se guardan igual (dedup) pero el checkpoint no se
-//      mueve y se cuentan errores consecutivos.
-//   5. Procesamiento con lock: toma pendientes de la cola (incluido el
-//      rezago de corridas anteriores) y los clasifica con Gemini dentro
-//      del presupuesto de tiempo. Lo que no alcanza queda pendiente para
-//      la siguiente corrida — nunca se pierde.
+//   1. Se consulta la corrida en la API de Apify (estado autoritativo) y se
+//      RECHAZA si no pertenece a la Task autorizada — antes de escribir nada.
+//   2. beginRun: idempotencia por apify_run_id (webhooks repetidos).
+//   3. Se lee el input real de la corrida (ventana onlyPostsNewerThan,
+//      resultsLimit, grupos) y se vincula con su solicitud manual o de
+//      recuperación, si la hay.
+//   4. Ingesta atómica del dataset completo en fb_scraped_posts: aquí se
+//      deduplica, ANTES de Gemini.
+//   5. Checkpoint efectivo por grupo (covered_until): solo avanza si la
+//      corrida terminó en SUCCEEDED, no llegó a resultsLimit y su ventana se
+//      solapa con el checkpoint. Si hay hueco o tope → needs_recovery.
+//   6. Recuperación automática con límites de costo (opcional por config).
+//   7. Clasificación con lock: drena la cola (incluido el rezago) dentro del
+//      presupuesto de tiempo. Lo que no alcanza queda pendiente.
+//   8. Recupera corridas interrumpidas (status 'running' abandonado).
 import { createHash } from 'node:crypto'
 import type { ApifyPost } from '../apify-processing'
 
@@ -54,6 +56,7 @@ export type IngestAction = 'new' | 'updated' | 'unchanged'
 
 export interface ClaimedPost {
   id: string
+  dedup_key: string
   raw: ScrapedPost
   content_hash: string
   fingerprint: string | null
@@ -91,10 +94,33 @@ export interface GroupProgress {
   group_title: string | null
   newest_post_at: string | null
   newest_post_id: string | null
+  /** Inicio de la ventana de la corrida (null = sin límite). */
+  covered_from: string | null
+  /** Inicio de la corrida. */
+  covered_to: string
+  /** La corrida llegó a resultsLimit: la ventana NO quedó completa. */
+  truncated: boolean
+  is_recovery: boolean
 }
+
+export interface RunInput {
+  startUrls: string[]
+  onlyPostsNewerThan: string | null
+  resultsLimit: number | null
+}
+
+export interface RecoveryCandidate {
+  group_key: string
+  group_url: string | null
+  recovery_from: string | null
+  recovery_attempts: number
+}
+
+export type RunKind = 'scheduled' | 'manual' | 'recovery'
 
 export interface RunStats {
   status: 'succeeded' | 'partial' | 'failed' | 'skipped'
+  run_kind: RunKind
   apify_status: string | null
   groups_processed: number
   posts_extracted: number
@@ -105,16 +131,29 @@ export interface RunStats {
   posts_saved: number
   posts_failed: number
   gemini_requests: number
+  posts_claimed: number
+  posts_processed: number
+  posts_deferred: number
+  processing_ms: number
+  truncated_groups: number
+  recovery_launched: number
   backlog_pending: number | null
   checkpoint_advanced: boolean
   processing_skipped_reason: string | null
+  alerts: string[]
   error_messages: string[]
   duration_ms: number
 }
 
 export interface SyncStore {
   beginRun(apifyRunId: string, eventType: string | null): Promise<{ runId: string; proceed: boolean; reason: string }>
-  findImportRequest(apifyRunId: string): Promise<{ id: string; toDate: string | null } | null>
+  resolveImportRequest(
+    apifyRunId: string,
+    runStartedAt: string,
+    newerThan: string | null,
+    groupUrls: string[],
+  ): Promise<{ id: string; kind: 'manual' | 'recovery'; groupKey: string | null } | null>
+  completeImportRequest(id: string): Promise<void>
   ingest(runId: string, rows: IngestRow[]): Promise<Array<{ dedup_key: string; action: IngestAction }>>
   advanceCheckpoints(runId: string, groups: GroupProgress[]): Promise<void>
   failCheckpoints(runId: string, groupKeys: string[] | null, error: string): Promise<void>
@@ -128,8 +167,17 @@ export interface SyncStore {
   getTargetStates(
     targets: Array<{ table: 'properties' | 'demands'; id: string }>,
   ): Promise<Map<string, 'review' | 'approved'>>
-  countBacklog(): Promise<number>
+  backlog(): Promise<{ count: number; oldestAt: string | null }>
   finishRun(runId: string, stats: RunStats): Promise<void>
+  // Recuperación
+  listRecoveryCandidates(): Promise<RecoveryCandidate[]>
+  recoveryUsage(sinceIso: string): Promise<{ launchedSince: number; active: number }>
+  createLaunchRequest(kind: 'manual' | 'recovery', groupKey: string | null, input: Record<string, unknown>): Promise<string>
+  linkLaunchRequest(id: string, apifyRunId: string): Promise<void>
+  failLaunchRequest(id: string): Promise<void>
+  blockRecovery(groupKey: string): Promise<void>
+  /** Corridas que quedaron 'running' (función interrumpida). */
+  findStaleRuns(olderThanMinutes: number, limit: number): Promise<string[]>
 }
 
 export interface ApifyRunInfo {
@@ -137,13 +185,15 @@ export interface ApifyRunInfo {
   status: string
   actorTaskId: string | null
   defaultDatasetId: string | null
+  startedAt: string | null
 }
 
 export interface ApifySource {
   getRun(runId: string): Promise<ApifyRunInfo>
   getDatasetItems(datasetId: string): Promise<ScrapedPost[]>
-  /** URLs de grupos configuradas en el input de la corrida (best effort). */
-  getRunGroupUrls(runId: string): Promise<string[]>
+  getRunInput(runId: string): Promise<RunInput>
+  /** Lanza la Task con un input que sobreescribe el configurado. */
+  launchRun(input: Record<string, unknown>): Promise<{ id: string }>
 }
 
 export type ProcessOutcome =
@@ -158,27 +208,71 @@ export interface PostProcessor {
     updateTargets: Map<ScrapedPost, { table: 'properties' | 'demands'; id: string }>,
     batchIds: Map<ScrapedPost, string>,
     deadlineMs: number,
+    sourceKeys: Map<ScrapedPost, string>,
   ): Promise<{ outcomes: Map<ScrapedPost, ProcessOutcome>; geminiRequests: number }>
 }
 
+export interface RecoveryConfig {
+  /** false → solo se detectan y reportan huecos; no se lanzan corridas. */
+  enabled: boolean
+  maxRunsPerDay: number
+  maxConcurrent: number
+  baseResultsLimit: number
+  maxResultsLimit: number
+  /** Intentos truncados antes de bloquear el grupo (decisión manual). */
+  maxAttempts: number
+  /** Huecos más antiguos que esto no se recuperan automáticamente. */
+  maxLookbackHours: number
+  /** Solapamiento extra hacia atrás desde el checkpoint. */
+  marginMinutes: number
+}
+
 export interface SyncConfig {
-  /** Si se define, se rechazan corridas de otra Task. */
-  expectedTaskId?: string | null
+  /** ID real de la Task autorizada (obligatorio). */
+  expectedTaskId: string
   processingDeadlineMs: number
   claimLimit: number
   lockTtlSeconds: number
   staleClaimSeconds: number
   maxAttempts: number
   ingestChunkSize: number
+  /** Cómo aplica el actor resultsLimit: por URL de grupo o total. */
+  resultsLimitScope: 'per_url' | 'total'
+  recovery: RecoveryConfig
+  backlogAlertThreshold: number
+  oldestPendingAlertMinutes: number
+  staleRunMinutes: number
+  /** Internos */
+  skipProcessing?: boolean
+  recoverStaleRuns?: boolean
 }
 
-export const DEFAULT_SYNC_CONFIG: Omit<SyncConfig, 'processingDeadlineMs'> = {
-  expectedTaskId: null,
+export const DEFAULT_RECOVERY_CONFIG: RecoveryConfig = {
+  enabled: false,
+  maxRunsPerDay: 8,
+  maxConcurrent: 2,
+  baseResultsLimit: 60,
+  maxResultsLimit: 240,
+  maxAttempts: 3,
+  maxLookbackHours: 48,
+  marginMinutes: 10,
+}
+
+export const DEFAULT_SYNC_CONFIG: Omit<SyncConfig, 'processingDeadlineMs' | 'expectedTaskId'> = {
   claimLimit: 20,
   lockTtlSeconds: 90, // > maxDuration (60 s): una función muerta libera el lock sola
   staleClaimSeconds: 180,
   maxAttempts: 5,
   ingestChunkSize: 250,
+  // Conservador: la documentación pública del actor no aclara si el límite
+  // es por grupo o total. Con 'total', una corrida que llega al tope marca
+  // todos sus grupos como incompletos.
+  resultsLimitScope: 'total',
+  recovery: DEFAULT_RECOVERY_CONFIG,
+  backlogAlertThreshold: 100,
+  oldestPendingAlertMinutes: 120,
+  staleRunMinutes: 10,
+  recoverStaleRuns: true,
 }
 
 export const PROCESSING_LOCK = 'apify-sync-processing'
@@ -329,32 +423,6 @@ export function toIngestRow(post: ScrapedPost, importBatchId: string | null = nu
   }
 }
 
-export function computeGroupProgress(rows: IngestRow[], inputGroupUrls: string[]): GroupProgress[] {
-  const groups = new Map<string, GroupProgress>()
-  for (const url of inputGroupUrls) {
-    const key = groupKeyFromUrl(url)
-    if (key && !groups.has(key)) {
-      groups.set(key, { group_key: key, group_url: url, group_title: null, newest_post_at: null, newest_post_id: null })
-    }
-  }
-  for (const row of rows) {
-    const g = groups.get(row.group_key) ?? {
-      group_key: row.group_key,
-      group_url: row.raw.facebookUrl || row.raw.inputUrl || null,
-      group_title: null,
-      newest_post_at: null,
-      newest_post_id: null,
-    }
-    g.group_title = g.group_title || row.raw.groupTitle || null
-    if (row.posted_at && (!g.newest_post_at || row.posted_at > g.newest_post_at)) {
-      g.newest_post_at = row.posted_at
-      g.newest_post_id = row.fb_post_id
-    }
-    groups.set(row.group_key, g)
-  }
-  return [...groups.values()]
-}
-
 // ------------------------------------------------------------------
 // Reintentos
 // ------------------------------------------------------------------
@@ -397,6 +465,82 @@ function chunk<T>(items: T[], size: number): T[][] {
 }
 
 // ------------------------------------------------------------------
+// Ventana de la corrida y cobertura por grupo
+// ------------------------------------------------------------------
+
+const RELATIVE_UNITS_MS: Record<string, number> = {
+  minute: 60_000,
+  hour: 3_600_000,
+  day: 86_400_000,
+  week: 7 * 86_400_000,
+  month: 30 * 86_400_000,
+  year: 365 * 86_400_000,
+}
+
+/**
+ * Inicio de la ventana de onlyPostsNewerThan. null = sin límite;
+ * undefined = valor no reconocido (se trata como cobertura desconocida).
+ * Fechas sin zona se interpretan en UTC, como hace el actor.
+ */
+export function parseNewerThan(value: string | null | undefined, runStartedAt: string): string | null | undefined {
+  if (value == null || value.trim() === '') return null
+  const v = value.trim()
+  const rel = v.match(/^(\d+)\s*(minute|hour|day|week|month|year)s?$/i)
+  if (rel) {
+    const unit = RELATIVE_UNITS_MS[rel[2].toLowerCase()]
+    return new Date(Date.parse(runStartedAt) - Number(rel[1]) * unit).toISOString()
+  }
+  const iso = /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(v) ? `${v}Z` : v
+  const t = Date.parse(iso)
+  return Number.isFinite(t) ? new Date(t).toISOString() : undefined
+}
+
+export function computeGroupProgress(
+  rows: IngestRow[],
+  input: RunInput,
+  runStartedAt: string,
+  isRecovery: boolean,
+  scope: 'per_url' | 'total',
+): GroupProgress[] {
+  const windowStart = parseNewerThan(input.onlyPostsNewerThan, runStartedAt)
+  const groups = new Map<string, GroupProgress & { count: number }>()
+  const blank = (key: string, url: string | null) => ({
+    group_key: key,
+    group_url: url,
+    group_title: null,
+    newest_post_at: null,
+    newest_post_id: null,
+    covered_from: windowStart ?? null,
+    covered_to: runStartedAt,
+    truncated: windowStart === undefined, // input no reconocido → no se da por cubierto
+    is_recovery: isRecovery,
+    count: 0,
+  })
+  for (const url of input.startUrls) {
+    const key = groupKeyFromUrl(url)
+    if (key && !groups.has(key)) groups.set(key, blank(key, url))
+  }
+  for (const row of rows) {
+    const g = groups.get(row.group_key) ?? blank(row.group_key, row.raw.facebookUrl || row.raw.inputUrl || null)
+    g.count++
+    g.group_title = g.group_title || row.raw.groupTitle || null
+    if (row.posted_at && (!g.newest_post_at || row.posted_at > g.newest_post_at)) {
+      g.newest_post_at = row.posted_at
+      g.newest_post_id = row.fb_post_id
+    }
+    groups.set(row.group_key, g)
+  }
+  const limit = input.resultsLimit
+  if (limit && limit > 0) {
+    const total = rows.length
+    for (const g of groups.values()) {
+      if (scope === 'per_url' ? g.count >= limit : total >= limit) g.truncated = true
+    }
+  }
+  return [...groups.values()].map(({ count: _count, ...g }) => g)
+}
+
+// ------------------------------------------------------------------
 // Corrida completa
 // ------------------------------------------------------------------
 
@@ -411,6 +555,8 @@ export interface SyncDeps {
 export interface SyncResult extends RunStats {
   runId: string | null
   skipped: boolean
+  /** La corrida no pertenece a la Task autorizada. */
+  rejected: boolean
   reason: string
   /** true → responder 5xx para que Apify reenvíe el webhook. */
   retryable: boolean
@@ -419,6 +565,7 @@ export interface SyncResult extends RunStats {
 function emptyStats(): RunStats {
   return {
     status: 'succeeded',
+    run_kind: 'scheduled',
     apify_status: null,
     groups_processed: 0,
     posts_extracted: 0,
@@ -429,9 +576,16 @@ function emptyStats(): RunStats {
     posts_saved: 0,
     posts_failed: 0,
     gemini_requests: 0,
+    posts_claimed: 0,
+    posts_processed: 0,
+    posts_deferred: 0,
+    processing_ms: 0,
+    truncated_groups: 0,
+    recovery_launched: 0,
     backlog_pending: null,
     checkpoint_advanced: false,
     processing_skipped_reason: null,
+    alerts: [],
     error_messages: [],
     duration_ms: 0,
   }
@@ -449,42 +603,71 @@ export async function runIncrementalSync(
   const startedAt = now()
   const { store, apify } = deps
   const stats = emptyStats()
+  const done = (extra: Partial<SyncResult>): SyncResult => ({
+    ...stats,
+    runId: null,
+    skipped: false,
+    rejected: false,
+    reason: '',
+    retryable: false,
+    ...extra,
+  })
+
+  if (!config.expectedTaskId) {
+    // Sin Task autorizada configurada no se procesa nada (fail-closed).
+    return done({ status: 'skipped', skipped: true, rejected: true, reason: 'missing_task_id' })
+  }
+
+  // 1. Pertenencia a la Task ANTES de escribir nada: un id de corrida ajeno
+  // (o inventado) no deja rastro en el historial ni consume la cola.
+  let run: ApifyRunInfo
+  try {
+    run = await withRetry(() => apify.getRun(input.apifyRunId))
+  } catch (err) {
+    return done({
+      status: 'failed',
+      reason: 'apify_unavailable',
+      retryable: !(err instanceof NonRetryableError),
+      error_messages: [errorMessage(err)],
+    })
+  }
+  if (!run.actorTaskId || run.actorTaskId !== config.expectedTaskId) {
+    return done({ status: 'skipped', skipped: true, rejected: true, reason: 'foreign_task', apify_status: run.status })
+  }
 
   const begin = await withRetry(() => store.beginRun(input.apifyRunId, input.eventType))
   if (!begin.proceed) {
-    return { ...stats, status: 'skipped', runId: begin.runId, skipped: true, reason: begin.reason, retryable: false }
+    return done({ status: 'skipped', runId: begin.runId, skipped: true, reason: begin.reason })
   }
   const runId = begin.runId
   let retryable = false
+  let importRequestId: string | null = null
 
-  // ---- Extracción + ingesta ----
+  // ---- Extracción + ingesta + checkpoint ----
   try {
-    const run = await withRetry(() => apify.getRun(input.apifyRunId))
     stats.apify_status = run.status
-    if (config.expectedTaskId && run.actorTaskId && run.actorTaskId !== config.expectedTaskId) {
-      throw new NonRetryableError('La corrida no pertenece a la Task configurada (APIFY_TASK_ID)')
-    }
     if (!TERMINAL_STATES.has(run.status)) {
       retryable = true
       throw new Error(`La corrida de Apify aún no termina (estado ${run.status})`)
     }
+    const runStartedAt = run.startedAt ?? new Date(startedAt).toISOString()
 
-    const [items, inputGroupUrls, importRequest] = await Promise.all([
-      run.defaultDatasetId ? withRetry(() => apify.getDatasetItems(run.defaultDatasetId as string)) : Promise.resolve([]),
-      apify.getRunGroupUrls(input.apifyRunId).catch(() => [] as string[]),
-      withRetry(() => store.findImportRequest(input.apifyRunId)),
-    ])
+    const runInput = await withRetry(() => apify.getRunInput(input.apifyRunId))
+    const request = await withRetry(() =>
+      store.resolveImportRequest(input.apifyRunId, runStartedAt, runInput.onlyPostsNewerThan, runInput.startUrls),
+    )
+    importRequestId = request?.id ?? null
+    stats.run_kind = request?.kind ?? 'scheduled'
+
+    const items = run.defaultDatasetId
+      ? await withRetry(() => apify.getDatasetItems(run.defaultDatasetId as string))
+      : []
     stats.posts_extracted = items.length
 
-    // Solo las extracciones manuales con fecha "Hasta" recortan posts.
-    let posts = items
-    if (importRequest?.toDate) {
-      const cutoff = Date.parse(`${importRequest.toDate}T23:59:59`)
-      posts = items.filter((p) => !p.time || Date.parse(p.time) <= cutoff)
-      stats.posts_discarded += items.length - posts.length
-    }
-
-    const rows = posts.map((p) => toIngestRow(p, importRequest?.id ?? null))
+    // Nada se descarta por fecha: todo lo extraído (ya pagado en Apify) entra
+    // a la cola deduplicada. Una extracción manual solo etiqueta su lote.
+    const batchId = request?.kind === 'manual' ? request.id : null
+    const rows = items.map((p) => toIngestRow(p, batchId))
     for (const part of chunk(rows, config.ingestChunkSize)) {
       const results = await withRetry(() => store.ingest(runId, part))
       for (const r of results) {
@@ -496,12 +679,16 @@ export async function runIncrementalSync(
     // Repetidos dentro del mismo dataset colapsan en la ingesta.
     stats.posts_duplicate += Math.max(rows.length - (stats.posts_new + stats.posts_updated + stats.posts_duplicate), 0)
 
-    const groups = computeGroupProgress(rows, inputGroupUrls)
+    const groups = computeGroupProgress(rows, runInput, runStartedAt, request?.kind === 'recovery', config.resultsLimitScope)
     stats.groups_processed = groups.length
+    stats.truncated_groups = groups.filter((g) => g.truncated).length
 
     if (run.status === TERMINAL_OK) {
       await withRetry(() => store.advanceCheckpoints(runId, groups))
-      stats.checkpoint_advanced = true
+      stats.checkpoint_advanced = stats.truncated_groups === 0
+      if (stats.truncated_groups > 0) {
+        stats.alerts.push(`${stats.truncated_groups} grupo(s) llegaron a resultsLimit: checkpoint sin avanzar, requieren recuperación`)
+      }
     } else {
       // Corrida incompleta: lo extraído quedó guardado (dedup), pero el
       // checkpoint NO avanza.
@@ -518,30 +705,139 @@ export async function runIncrementalSync(
     await store.failCheckpoints(runId, null, errorMessage(err)).catch(() => undefined)
   }
 
-  // ---- Procesamiento (también drena el rezago de corridas anteriores) ----
+  if (importRequestId && stats.status !== 'failed') {
+    await store.completeImportRequest(importRequestId).catch(() => undefined)
+  }
+
+  // ---- Recuperación de huecos (con límites de costo) ----
   if (stats.status !== 'failed') {
+    await planRecoveries(deps, config, stats).catch((err) => {
+      stats.alerts.push(`Planificación de recuperación falló: ${errorMessage(err)}`)
+    })
+  }
+
+  // ---- Clasificación (también drena el rezago de corridas anteriores) ----
+  if (stats.status !== 'failed' && !config.skipProcessing) {
     await processQueue(deps, config, stats).catch((err) => {
       stats.error_messages.push(`Procesamiento: ${errorMessage(err)}`)
     })
   }
 
-  stats.backlog_pending = await store.countBacklog().catch(() => null)
+  // ---- Corridas interrumpidas ----
+  if (config.recoverStaleRuns !== false && !config.skipProcessing) {
+    await recoverStaleRuns(deps, config, stats).catch(() => undefined)
+  }
+
+  await addBacklogAlerts(store, config, stats, now)
   stats.duration_ms = now() - startedAt
   await withRetry(() => store.finishRun(runId, stats)).catch((err) => {
     console.error('No se pudo cerrar el registro de la corrida:', errorMessage(err))
   })
 
-  return { ...stats, runId, skipped: false, reason: begin.reason, retryable: stats.status === 'failed' && retryable }
+  return done({ runId, reason: begin.reason, retryable: stats.status === 'failed' && retryable })
+}
+
+async function addBacklogAlerts(store: SyncStore, config: SyncConfig, stats: RunStats, now: () => number) {
+  const backlog = await store.backlog().catch(() => null)
+  if (!backlog) return
+  stats.backlog_pending = backlog.count
+  if (backlog.count > config.backlogAlertThreshold) {
+    stats.alerts.push(`Cola con ${backlog.count} pendientes (umbral ${config.backlogAlertThreshold}): Gemini no da abasto`)
+  }
+  if (backlog.oldestAt) {
+    const ageMin = Math.round((now() - Date.parse(backlog.oldestAt)) / 60_000)
+    if (ageMin > config.oldestPendingAlertMinutes) {
+      stats.alerts.push(`El pendiente más antiguo tiene ${ageMin} min (umbral ${config.oldestPendingAlertMinutes})`)
+    }
+  }
+}
+
+function isoNoMs(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19)
+}
+
+/**
+ * Lanza corridas de recuperación para grupos con hueco o tope. Límites:
+ * corridas por día, simultáneas, resultsLimit creciente con tope, intentos
+ * máximos y antigüedad máxima del hueco. Al exceder un límite el grupo se
+ * bloquea o se reporta: nunca se gasta sin control.
+ */
+async function planRecoveries(deps: SyncDeps, config: SyncConfig, stats: RunStats): Promise<void> {
+  const { store, apify } = deps
+  const now = (deps.now ?? Date.now)()
+  const rc = config.recovery
+  const candidates = await store.listRecoveryCandidates()
+  if (candidates.length === 0) return
+  if (!rc.enabled) {
+    stats.alerts.push(`${candidates.length} grupo(s) con hueco pendiente; recuperación automática desactivada`)
+    return
+  }
+  const usage = await store.recoveryUsage(new Date(now - 86_400_000).toISOString())
+  let slots = Math.min(rc.maxConcurrent - usage.active, rc.maxRunsPerDay - usage.launchedSince)
+  if (slots <= 0) {
+    stats.alerts.push(`Límite de recuperaciones alcanzado (${usage.launchedSince}/${rc.maxRunsPerDay} hoy, ${usage.active} activas)`)
+    return
+  }
+  const floor = now - rc.maxLookbackHours * 3_600_000
+  for (const c of candidates) {
+    if (slots <= 0) break
+    if (!c.group_url) continue
+    if (c.recovery_attempts >= rc.maxAttempts) {
+      await store.blockRecovery(c.group_key)
+      stats.alerts.push(`${c.group_key}: ${c.recovery_attempts} recuperaciones truncadas; bloqueado (revisar manualmente)`)
+      continue
+    }
+    const fromMs = c.recovery_from ? Date.parse(c.recovery_from) - rc.marginMinutes * 60_000 : NaN
+    if (!Number.isFinite(fromMs) || fromMs < floor) {
+      await store.blockRecovery(c.group_key)
+      stats.alerts.push(`${c.group_key}: hueco mayor a ${rc.maxLookbackHours} h; bloqueado (extracción manual con "Desde")`)
+      continue
+    }
+    const runInput = {
+      startUrls: [{ url: c.group_url }],
+      onlyPostsNewerThan: isoNoMs(fromMs),
+      resultsLimit: Math.min(rc.baseResultsLimit * 2 ** c.recovery_attempts, rc.maxResultsLimit),
+      viewOption: 'CHRONOLOGICAL',
+    }
+    const requestId = await store.createLaunchRequest('recovery', c.group_key, runInput)
+    try {
+      const launched = await withRetry(() => apify.launchRun(runInput), { attempts: 2 })
+      await store.linkLaunchRequest(requestId, launched.id)
+      stats.recovery_launched++
+      slots--
+    } catch (err) {
+      await store.failLaunchRequest(requestId).catch(() => undefined)
+      stats.alerts.push(`${c.group_key}: no se pudo lanzar la recuperación (${errorMessage(err)})`)
+    }
+  }
+}
+
+async function recoverStaleRuns(deps: SyncDeps, config: SyncConfig, stats: RunStats): Promise<void> {
+  const now = deps.now ?? Date.now
+  if (now() > config.processingDeadlineMs - 10_000) return
+  const stale = await deps.store.findStaleRuns(config.staleRunMinutes, 1)
+  for (const apifyRunId of stale) {
+    const res = await runIncrementalSync(
+      deps,
+      { apifyRunId, eventType: 'RECOVERY.STALE_RUN' },
+      { ...config, skipProcessing: true, recoverStaleRuns: false },
+    )
+    stats.alerts.push(`Corrida interrumpida ${apifyRunId} recuperada (${res.status}, ${res.posts_new} nuevas)`)
+  }
 }
 
 /**
  * Solo procesa la cola (sin extraer). Lo usa el botón "Procesar pendientes"
- * del panel para drenar el rezago sin gastar resultados de Apify.
+ * del panel para drenar el rezago sin gastar resultados de Apify; también
+ * recupera corridas interrumpidas.
  */
 export async function drainQueue(deps: SyncDeps, config: SyncConfig): Promise<RunStats> {
   const stats = emptyStats()
   await processQueue(deps, config, stats)
-  stats.backlog_pending = await deps.store.countBacklog().catch(() => null)
+  if (config.recoverStaleRuns !== false && config.expectedTaskId) {
+    await recoverStaleRuns(deps, config, stats).catch(() => undefined)
+  }
+  await addBacklogAlerts(deps.store, config, stats, deps.now ?? Date.now)
   return stats
 }
 
@@ -559,11 +855,13 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
     stats.processing_skipped_reason = 'otra ejecución tiene el lock'
     return
   }
+  const t0 = now()
   try {
     const claimed = await withRetry(() => store.claim(holder, config.claimLimit, config.staleClaimSeconds))
+    stats.posts_claimed = claimed.length
     if (claimed.length === 0) return
     const completions: Completion[] = []
-    const done = (c: Completion) => completions.push(c)
+    const complete = (c: Completion) => completions.push(c)
 
     // 1. Cross-post: misma huella ya resuelta en otra publicación.
     const fps = claimed.filter((c) => !c.is_update && c.fingerprint).map((c) => c.fingerprint as string)
@@ -579,13 +877,14 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
     const byPost = new Map<ScrapedPost, ClaimedPost>()
     const targetsForProcessor = new Map<ScrapedPost, { table: 'properties' | 'demands'; id: string }>()
     const batchIds = new Map<ScrapedPost, string>()
+    const sourceKeys = new Map<ScrapedPost, string>()
     const seenFingerprints = new Map<string, string>()
 
     for (const c of claimed) {
       if (!c.is_update && c.fingerprint) {
         const prior = matches.get(c.fingerprint)
         if (prior) {
-          done({ id: c.id, claimed_hash: c.content_hash, result: 'duplicate', duplicate_of: prior })
+          complete({ id: c.id, claimed_hash: c.content_hash, result: 'duplicate', duplicate_of: prior })
           stats.posts_duplicate++
           continue
         }
@@ -593,7 +892,7 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
           // Mismo anuncio en este mismo lote: se pospone (sin gastar intento)
           // hasta que el primero quede resuelto. Si el primero fallara, este
           // se clasifica por sí mismo — nunca se pierde por ser "copia".
-          done({ id: c.id, claimed_hash: c.content_hash, result: 'deferred' })
+          complete({ id: c.id, claimed_hash: c.content_hash, result: 'deferred' })
           continue
         }
         seenFingerprints.set(c.fingerprint, c.id)
@@ -602,7 +901,7 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
         const state = targetStates.get(c.target_id)
         if (state === 'approved') {
           // Ya publicado por el operador: no se sobrescribe automáticamente.
-          done({ id: c.id, claimed_hash: c.content_hash, result: 'needs_manual_review' })
+          complete({ id: c.id, claimed_hash: c.content_hash, result: 'needs_manual_review' })
           continue
         }
         if (state === 'review') targetsForProcessor.set(c.raw, { table: c.target_table, id: c.target_id })
@@ -610,6 +909,7 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
       }
       toProcess.push(c.raw)
       byPost.set(c.raw, c)
+      sourceKeys.set(c.raw, c.dedup_key)
       if (c.import_batch_id) batchIds.set(c.raw, c.import_batch_id)
     }
 
@@ -619,6 +919,7 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
         targetsForProcessor,
         batchIds,
         config.processingDeadlineMs,
+        sourceKeys,
       )
       stats.gemini_requests += geminiRequests
       for (const post of toProcess) {
@@ -628,41 +929,39 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
         switch (o.status) {
           case 'saved':
             stats.posts_saved++
-            done({ ...base, result: 'saved', target_table: o.table, target_id: o.id ?? undefined })
+            complete({ ...base, result: 'saved', target_table: o.table, target_id: o.id ?? undefined })
             break
           case 'updated':
-            done({ ...base, result: 'updated', target_table: o.table, target_id: o.id })
+            complete({ ...base, result: 'updated', target_table: o.table, target_id: o.id })
             break
           case 'duplicate':
             stats.posts_duplicate++
-            done({ ...base, result: 'duplicate' })
+            complete({ ...base, result: 'duplicate' })
             break
           case 'ignored':
             stats.posts_discarded++
-            done({ ...base, result: 'ignored' })
+            complete({ ...base, result: 'ignored' })
             break
           case 'stale_target':
-            done({ ...base, result: 'needs_manual_review' })
+            complete({ ...base, result: 'needs_manual_review' })
             break
           case 'deferred':
-            done({ ...base, result: 'deferred' })
+            complete({ ...base, result: 'deferred' })
             break
           case 'error':
             stats.posts_failed++
             stats.error_messages.push(o.error.slice(0, 200))
-            done({
-              ...base,
-              result: 'retry',
-              error: o.error,
-              retry_in_seconds: backoffSeconds(c.attempts),
-            })
+            complete({ ...base, result: 'retry', error: o.error, retry_in_seconds: backoffSeconds(c.attempts) })
             break
         }
       }
     }
 
+    stats.posts_deferred = completions.filter((c) => c.result === 'deferred').length
+    stats.posts_processed = completions.filter((c) => c.result !== 'deferred' && c.result !== 'retry').length
     await withRetry(() => store.complete(holder, completions, config.maxAttempts))
   } finally {
+    stats.processing_ms = now() - t0
     await store.releaseLock(PROCESSING_LOCK, holder).catch(() => undefined)
   }
 }

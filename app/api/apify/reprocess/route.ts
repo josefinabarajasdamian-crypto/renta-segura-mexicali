@@ -4,8 +4,14 @@ import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
-import { DEFAULT_SYNC_CONFIG, drainQueue } from '@/lib/apify-sync/core'
-import { createApifySource, createGeminiProcessor, createSupabaseSyncStore } from '@/lib/apify-sync/adapters'
+import { drainQueue } from '@/lib/apify-sync/core'
+import {
+  createApifySource,
+  createGeminiProcessor,
+  createSupabaseSyncStore,
+  resolveApifyTaskId,
+} from '@/lib/apify-sync/adapters'
+import { buildSyncConfig } from '@/lib/apify-sync/config'
 
 // Procesa la cola de publicaciones ya extraídas (fb_scraped_posts) que
 // siguen pendientes: no vuelve a raspar Facebook (no gasta resultados de
@@ -58,15 +64,22 @@ export async function POST() {
   }
 
   try {
+    // Con APIFY_TOKEN/APIFY_TASK_ID también recupera corridas interrumpidas
+    // (re-lee su dataset, sin lanzar extracciones nuevas). Sin ellos, solo
+    // clasifica la cola.
+    const apifyToken = process.env.APIFY_TOKEN ?? ''
+    const taskId =
+      apifyToken && process.env.APIFY_TASK_ID
+        ? await resolveApifyTaskId(apifyToken, process.env.APIFY_TASK_ID).catch(() => '')
+        : ''
     const stats = await drainQueue(
       {
         store: createSupabaseSyncStore(supabaseAdmin),
-        // drainQueue no consulta Apify; el token solo se exige al extraer.
-        apify: createApifySource(process.env.APIFY_TOKEN ?? ''),
+        apify: createApifySource(apifyToken, taskId),
         processor: createGeminiProcessor(supabaseAdmin, geminiKey),
         holder: `manual:${randomUUID()}`,
       },
-      { ...DEFAULT_SYNC_CONFIG, processingDeadlineMs: startedAt + TIME_BUDGET_MS },
+      buildSyncConfig(taskId, startedAt + TIME_BUDGET_MS),
     )
 
     if (stats.processing_skipped_reason) {

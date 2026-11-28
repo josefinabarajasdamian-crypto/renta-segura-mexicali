@@ -345,9 +345,13 @@ export async function processApifyPosts(
     updateTargets?: Map<ApifyPost, UpdateTarget>
     // Lote (import_requests) por publicación; tiene prioridad sobre importBatchId.
     batchIds?: Map<ApifyPost, string>
+    // Clave de la cola (fb_scraped_posts.dedup_key): hace idempotente el
+    // guardado si el proceso muere entre guardar y confirmar la cola.
+    sourceKeys?: Map<ApifyPost, string>
   } = {},
 ): Promise<ProcessResult> {
-  const { deadlineMs, updateTargets, batchIds } = options
+  const { deadlineMs, updateTargets, batchIds, sourceKeys } = options
+  const alreadySaved = await findSavedBySourceKey(admin, [...(sourceKeys?.values() ?? [])])
   const batchFor = (post: ApifyPost) => batchIds?.get(post) ?? importBatchId
   const waitForGeminiSlot = createGeminiPacer(deadlineMs)
   const outcomes = new Map<ApifyPost, PostOutcome>()
@@ -382,6 +386,11 @@ export async function processApifyPosts(
     posts,
     3,
     async (post): Promise<PostOutcome> => {
+      const sourceKey = sourceKeys?.get(post)
+      const saved = sourceKey ? alreadySaved.get(sourceKey) : undefined
+      // Ya se había guardado en un intento interrumpido: se vincula sin Gemini.
+      if (saved && !updateTargets?.has(post)) return { status: 'saved', table: saved.table, id: saved.id }
+
       const updateTarget = updateTargets?.get(post)
       if (updateTarget) return updateExistingFromPost(post, updateTarget, admin, geminiKey, waitForGeminiSlot, deadlineMs, countGeminiRequest)
 
@@ -433,11 +442,12 @@ export async function processApifyPosts(
           posted_at: post.time || null,
           source_group: post.groupTitle || null,
           import_batch_id: batchFor(post),
+          source_post_key: sourceKey ?? null,
         }).select('id').maybeSingle()
-        // 23505 = unique_violation: dos posts idénticos se procesaron al
-        // mismo tiempo (concurrencia) y ya se guardó el otro primero.
+        // 23505 = unique_violation: o bien este mismo post ya se guardó
+        // (source_post_key, reintento concurrente) o es un texto idéntico.
         if (error) {
-          if (error.code === '23505') return { status: 'duplicate' }
+          if (error.code === '23505') return resolveConflict(admin, 'demands', sourceKey)
           throw error
         }
         return { status: 'saved', table: 'demands', id: (inserted?.id as string | undefined) ?? null }
@@ -475,9 +485,10 @@ export async function processApifyPosts(
           source_group: post.groupTitle || null,
           import_batch_id: batchFor(post),
           image_hash: firstImage ? hashImage(firstImage) : null,
+          source_post_key: sourceKey ?? null,
         }).select('id').maybeSingle()
         if (error) {
-          if (error.code === '23505') return { status: 'duplicate' }
+          if (error.code === '23505') return resolveConflict(admin, 'properties', sourceKey)
           throw error
         }
         return { status: 'saved', table: 'properties', id: (inserted?.id as string | undefined) ?? null }
@@ -514,6 +525,32 @@ export async function processApifyPosts(
   })
 
   return { outcomes, geminiRequests, saved, duplicates, ignored, errors, attempted }
+}
+
+async function findSavedBySourceKey(
+  admin: SupabaseClient,
+  keys: string[],
+): Promise<Map<string, { table: 'properties' | 'demands'; id: string }>> {
+  const found = new Map<string, { table: 'properties' | 'demands'; id: string }>()
+  if (keys.length === 0) return found
+  for (const table of ['properties', 'demands'] as const) {
+    const { data, error } = await admin.from(table).select('id, source_post_key').in('source_post_key', keys)
+    if (error) throw error
+    for (const row of data ?? []) found.set(row.source_post_key as string, { table, id: row.id as string })
+  }
+  return found
+}
+
+async function resolveConflict(
+  admin: SupabaseClient,
+  table: 'properties' | 'demands',
+  sourceKey: string | undefined,
+): Promise<PostOutcome> {
+  if (sourceKey) {
+    const { data } = await admin.from(table).select('id').eq('source_post_key', sourceKey).maybeSingle()
+    if (data?.id) return { status: 'saved', table, id: data.id as string }
+  }
+  return { status: 'duplicate' }
 }
 
 function errorToMessage(reason: unknown): string {

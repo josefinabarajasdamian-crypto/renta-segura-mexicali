@@ -12,6 +12,8 @@ import {
   type IngestAction,
   type IngestRow,
   type PostProcessor,
+  type RecoveryCandidate,
+  type RunInput,
   type RunStats,
   type ScrapedPost,
   type SyncStore,
@@ -32,14 +34,21 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
       return { runId: row.run_id, proceed: row.proceed, reason: row.reason }
     },
 
-    async findImportRequest(apifyRunId) {
-      const { data, error } = await admin
-        .from('import_requests')
-        .select('id, to_date')
-        .eq('apify_run_id', apifyRunId)
-        .maybeSingle()
-      if (error) fail('import_requests', error)
-      return data ? { id: data.id as string, toDate: (data.to_date as string | null) ?? null } : null
+    async resolveImportRequest(apifyRunId, runStartedAt, newerThan, groupUrls) {
+      const { data, error } = await admin.rpc('resolve_import_request', {
+        p_apify_run_id: apifyRunId,
+        p_run_started_at: runStartedAt,
+        p_newer_than: newerThan,
+        p_group_urls: groupUrls,
+      })
+      if (error) fail('resolve_import_request', error)
+      const row = (data as Array<{ id: string; kind: 'manual' | 'recovery'; group_key: string | null }> | null)?.[0]
+      return row ? { id: row.id, kind: row.kind, groupKey: row.group_key } : null
+    },
+
+    async completeImportRequest(id) {
+      const { error } = await admin.from('import_requests').update({ completed_at: new Date().toISOString() }).eq('id', id)
+      if (error) fail('import_requests (completar)', error)
     },
 
     async ingest(runId, rows: IngestRow[]) {
@@ -123,13 +132,90 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
       return states
     },
 
-    async countBacklog() {
-      const { count, error } = await admin
-        .from('fb_scraped_posts')
-        .select('id', { count: 'exact', head: true })
-        .in('status', ['pending', 'processing'])
+    async backlog() {
+      const [{ count, error }, oldest] = await Promise.all([
+        admin.from('fb_scraped_posts').select('id', { count: 'exact', head: true }).in('status', ['pending', 'processing']),
+        admin
+          .from('fb_scraped_posts')
+          .select('first_seen_at')
+          .in('status', ['pending', 'processing'])
+          .order('first_seen_at', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+      ])
       if (error) fail('fb_scraped_posts (rezago)', error)
-      return count ?? 0
+      if (oldest.error) fail('fb_scraped_posts (antigüedad)', oldest.error)
+      return { count: count ?? 0, oldestAt: (oldest.data?.first_seen_at as string | undefined) ?? null }
+    },
+
+    async listRecoveryCandidates(): Promise<RecoveryCandidate[]> {
+      const [{ data, error }, active] = await Promise.all([
+        admin
+          .from('fb_group_checkpoints')
+          .select('group_key, group_url, recovery_from, recovery_attempts')
+          .eq('needs_recovery', true)
+          .eq('recovery_blocked', false),
+        activeRecoveries(admin),
+      ])
+      if (error) fail('fb_group_checkpoints (recuperación)', error)
+      const busy = new Set(active.map((r) => r.group_key))
+      return ((data ?? []) as RecoveryCandidate[]).filter((c) => !busy.has(c.group_key))
+    },
+
+    async recoveryUsage(sinceIso) {
+      const [{ count, error }, active] = await Promise.all([
+        admin
+          .from('import_requests')
+          .select('id', { count: 'exact', head: true })
+          .eq('kind', 'recovery')
+          .neq('status', 'failed')
+          .gte('created_at', sinceIso),
+        activeRecoveries(admin),
+      ])
+      if (error) fail('import_requests (uso)', error)
+      return { launchedSince: count ?? 0, active: active.length }
+    },
+
+    async createLaunchRequest(kind, groupKey, input) {
+      const { data, error } = await admin
+        .from('import_requests')
+        .insert({ kind, status: 'launching', group_key: groupKey, requested_input: input })
+        .select('id')
+        .single()
+      if (error || !data) fail('import_requests (crear)', error)
+      return (data as { id: string }).id
+    },
+
+    async linkLaunchRequest(id, apifyRunId) {
+      // Si el webhook ya la vinculó (llegó antes), no hay nada que hacer.
+      const { error } = await admin
+        .from('import_requests')
+        .update({ apify_run_id: apifyRunId, status: 'linked' })
+        .eq('id', id)
+        .is('apify_run_id', null)
+      if (error && error.code !== '23505') fail('import_requests (vincular)', error)
+    },
+
+    async failLaunchRequest(id) {
+      const { error } = await admin.from('import_requests').update({ status: 'failed' }).eq('id', id).is('apify_run_id', null)
+      if (error) fail('import_requests (fallo)', error)
+    },
+
+    async blockRecovery(groupKey) {
+      const { error } = await admin.rpc('block_fb_group_recovery', { p_group_key: groupKey })
+      if (error) fail('block_fb_group_recovery', error)
+    },
+
+    async findStaleRuns(olderThanMinutes, limit) {
+      const { data, error } = await admin
+        .from('apify_sync_runs')
+        .select('apify_run_id')
+        .eq('status', 'running')
+        .lt('started_at', new Date(Date.now() - olderThanMinutes * 60_000).toISOString())
+        .order('started_at', { ascending: true })
+        .limit(limit)
+      if (error) fail('apify_sync_runs (interrumpidas)', error)
+      return ((data ?? []) as Array<{ apify_run_id: string }>).map((r) => r.apify_run_id)
     },
 
     async finishRun(runId, stats: RunStats) {
@@ -146,6 +232,20 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
   }
 }
 
+// Recuperaciones lanzadas que aún no terminan (2 h máx.: si el webhook
+// nunca llegó, deja de bloquear al grupo).
+async function activeRecoveries(admin: SupabaseClient): Promise<Array<{ group_key: string }>> {
+  const { data, error } = await admin
+    .from('import_requests')
+    .select('group_key')
+    .eq('kind', 'recovery')
+    .in('status', ['launching', 'linked'])
+    .is('completed_at', null)
+    .gte('created_at', new Date(Date.now() - 2 * 3_600_000).toISOString())
+  if (error) fail('import_requests (activas)', error)
+  return (data ?? []) as Array<{ group_key: string }>
+}
+
 // ------------------------------------------------------------------
 // Apify REST API. El token va en el header Authorization, no en la URL.
 // ------------------------------------------------------------------
@@ -154,12 +254,13 @@ const APIFY_API = 'https://api.apify.com/v2'
 const DATASET_PAGE = 1000
 const DATASET_MAX_ITEMS = 5000
 
-async function apifyFetch(path: string, token: string, timeoutMs = 15_000): Promise<Response> {
+async function apifyFetch(path: string, token: string, timeoutMs = 15_000, init: RequestInit = {}): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await fetch(`${APIFY_API}${path}`, {
-      headers: { Authorization: `Bearer ${token}` },
+      ...init,
+      headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
       signal: controller.signal,
       cache: 'no-store',
     })
@@ -173,7 +274,21 @@ async function apifyFetch(path: string, token: string, timeoutMs = 15_000): Prom
   }
 }
 
-export function createApifySource(token: string): ApifySource {
+// APIFY_TASK_ID puede venir como "usuario~nombre"; actorTaskId de una
+// corrida es el ID real. Se resuelve una vez por instancia.
+const taskIdCache = new Map<string, string>()
+export async function resolveApifyTaskId(token: string, taskIdOrName: string): Promise<string> {
+  if (!taskIdOrName.includes('~')) return taskIdOrName
+  const cached = taskIdCache.get(taskIdOrName)
+  if (cached) return cached
+  const res = await apifyFetch(`/actor-tasks/${encodeURIComponent(taskIdOrName)}`, token)
+  const body = (await res.json()) as { data?: { id?: string } }
+  if (!body.data?.id) throw new NonRetryableError('No se pudo resolver APIFY_TASK_ID')
+  taskIdCache.set(taskIdOrName, body.data.id)
+  return body.data.id
+}
+
+export function createApifySource(token: string, taskId: string): ApifySource {
   return {
     async getRun(runId): Promise<ApifyRunInfo> {
       const res = await apifyFetch(`/actor-runs/${encodeURIComponent(runId)}`, token)
@@ -184,6 +299,7 @@ export function createApifySource(token: string): ApifySource {
         status: String(d.status ?? 'UNKNOWN'),
         actorTaskId: (d.actorTaskId as string | undefined) ?? null,
         defaultDatasetId: (d.defaultDatasetId as string | undefined) ?? null,
+        startedAt: (d.startedAt as string | undefined) ?? null,
       }
     },
 
@@ -201,12 +317,32 @@ export function createApifySource(token: string): ApifySource {
       return items
     },
 
-    async getRunGroupUrls(runId) {
+    async getRunInput(runId): Promise<RunInput> {
       const res = await apifyFetch(`/actor-runs/${encodeURIComponent(runId)}/key-value-store/records/INPUT`, token)
-      const input = (await res.json()) as { startUrls?: Array<{ url?: string } | string> }
-      return (input.startUrls ?? [])
-        .map((u) => (typeof u === 'string' ? u : u?.url))
-        .filter((u): u is string => typeof u === 'string')
+      const input = (await res.json()) as {
+        startUrls?: Array<{ url?: string } | string>
+        onlyPostsNewerThan?: string
+        resultsLimit?: number | string
+      }
+      const limit = Number(input.resultsLimit)
+      return {
+        startUrls: (input.startUrls ?? [])
+          .map((u) => (typeof u === 'string' ? u : u?.url))
+          .filter((u): u is string => typeof u === 'string'),
+        onlyPostsNewerThan: typeof input.onlyPostsNewerThan === 'string' ? input.onlyPostsNewerThan : null,
+        resultsLimit: Number.isFinite(limit) && limit > 0 ? limit : null,
+      }
+    },
+
+    async launchRun(runInput) {
+      const res = await apifyFetch(`/actor-tasks/${encodeURIComponent(taskId)}/runs`, token, 20_000, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(runInput),
+      })
+      const body = (await res.json()) as { data?: { id?: string } }
+      if (!body.data?.id) throw new Error('Apify no devolvió el id de la corrida')
+      return { id: body.data.id }
     },
   }
 }
@@ -217,10 +353,11 @@ export function createApifySource(token: string): ApifySource {
 
 export function createGeminiProcessor(admin: SupabaseClient, geminiKey: string): PostProcessor {
   return {
-    async process(posts, updateTargets, batchIds, deadlineMs) {
+    async process(posts, updateTargets, batchIds, deadlineMs, sourceKeys) {
       const result = await processApifyPosts(posts as ApifyPost[], null, admin, geminiKey, {
         deadlineMs,
         batchIds: batchIds as Map<ApifyPost, string>,
+        sourceKeys: sourceKeys as Map<ApifyPost, string>,
         updateTargets: updateTargets as Map<ApifyPost, { table: 'properties' | 'demands'; id: string }>,
       })
       return { outcomes: result.outcomes, geminiRequests: result.geminiRequests }

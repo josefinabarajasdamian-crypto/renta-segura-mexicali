@@ -1,54 +1,52 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { NextResponse } from 'next/server'
-import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
+import { supabaseAdmin } from '@/lib/supabase-admin'
 import { processApifyPosts, summarizeProcessResult, type ApifyPost } from '@/lib/apify-processing'
-import { DEFAULT_SYNC_CONFIG, runIncrementalSync } from '@/lib/apify-sync/core'
-import { createApifySource, createGeminiProcessor, createSupabaseSyncStore } from '@/lib/apify-sync/adapters'
+import { runIncrementalSync } from '@/lib/apify-sync/core'
+import {
+  createApifySource,
+  createGeminiProcessor,
+  createSupabaseSyncStore,
+  resolveApifyTaskId,
+} from '@/lib/apify-sync/adapters'
+import { buildSyncConfig, missingWebhookConfig } from '@/lib/apify-sync/config'
 
-// Procesar cada post (imagen + Gemini) uno por uno tardaba más de los 10s
-// por default de Vercel y Apify nunca recibía respuesta (quedaba "Unknown").
-// Le damos más margen y además procesamos los posts en paralelo.
 export const maxDuration = 60
 
 // Presupuesto para clasificar con Gemini (15 solicitudes/min en el tier
 // gratis). La ingesta de TODO el dataset ocurre antes y no depende de este
 // límite: lo que no alcance a clasificarse queda en la cola
 // (fb_scraped_posts) y lo toma la siguiente corrida o el botón "Procesar
-// pendientes" — ya no se pierde nada.
+// pendientes".
 const TIME_BUDGET_MS = 30_000
 
 // Comparación en tiempo constante (un !== filtra por tiempo cuántos
 // caracteres coinciden).
-function isValidSecret(received: string | null): boolean {
-  const expected = process.env.APIFY_WEBHOOK_SECRET
-  if (!received || !expected) return false
+function isValidSecret(received: string | null, expected: string): boolean {
+  if (!received) return false
   const a = Buffer.from(received)
   const b = Buffer.from(expected)
   return a.length === b.length && timingSafeEqual(a, b)
 }
 
+// Los payloads de prueba (posts arbitrarios en el body) se saltan la
+// validación contra la Task de Apify, así que NUNCA se aceptan en
+// producción y en otros entornos requieren activarlos explícitamente.
+function testPayloadsAllowed(): boolean {
+  return process.env.VERCEL_ENV !== 'production' && process.env.APIFY_ALLOW_TEST_PAYLOADS === '1'
+}
+
 export async function POST(req: Request) {
   const startedAt = Date.now()
-  if (!isValidSecret(req.headers.get('x-apify-secret'))) {
+
+  // Fail-closed: sin la configuración de seguridad completa no se acepta nada.
+  const missing = missingWebhookConfig()
+  if (missing.length > 0 || !supabaseAdmin) {
+    console.error('Webhook de Apify rechazado: falta configuración', missing)
+    return NextResponse.json({ error: 'Webhook no configurado' }, { status: 503 })
+  }
+  if (!isValidSecret(req.headers.get('x-apify-secret'), process.env.APIFY_WEBHOOK_SECRET as string)) {
     return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
-  }
-
-  const geminiKey = process.env.GEMINI_API_KEY
-  if (!geminiKey) {
-    return NextResponse.json(
-      { error: 'Falta configurar GEMINI_API_KEY en las variables de entorno.' },
-      { status: 500 },
-    )
-  }
-
-  if (!isSupabaseAdminConfigured || !supabaseAdmin) {
-    return NextResponse.json(
-      {
-        error:
-          'Falta configurar NEXT_PUBLIC_SUPABASE_URL y/o SUPABASE_SERVICE_ROLE_KEY en las variables de entorno.',
-      },
-      { status: 500 },
-    )
   }
 
   let body: Record<string, unknown>
@@ -58,32 +56,28 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Cuerpo de la solicitud inválido' }, { status: 400 })
   }
 
-  // Webhook real de Apify (SUCCEEDED / FAILED / TIMED_OUT / ABORTED):
-  // extracción incremental con cola, checkpoints e idempotencia.
+  const apifyToken = process.env.APIFY_TOKEN as string
+  const geminiKey = process.env.GEMINI_API_KEY as string
   const eventData = body?.eventData as { actorRunId?: string } | undefined
   const resource = body?.resource as { id?: string } | undefined
   const apifyRunId = eventData?.actorRunId || resource?.id
+
   if (apifyRunId) {
-    const apifyToken = process.env.APIFY_TOKEN
-    if (!apifyToken) {
-      return NextResponse.json({ error: 'Falta configurar APIFY_TOKEN.' }, { status: 500 })
-    }
     try {
+      const taskId = await resolveApifyTaskId(apifyToken, process.env.APIFY_TASK_ID as string)
       const result = await runIncrementalSync(
         {
           store: createSupabaseSyncStore(supabaseAdmin),
-          apify: createApifySource(apifyToken),
+          apify: createApifySource(apifyToken, taskId),
           processor: createGeminiProcessor(supabaseAdmin, geminiKey),
           holder: `${apifyRunId}:${randomUUID()}`,
         },
         { apifyRunId, eventType: typeof body?.eventType === 'string' ? body.eventType : null },
-        {
-          ...DEFAULT_SYNC_CONFIG,
-          // Un id de Task "usuario~nombre" no se puede comparar con actorTaskId.
-          expectedTaskId: process.env.APIFY_TASK_ID?.includes('~') ? null : process.env.APIFY_TASK_ID || null,
-          processingDeadlineMs: startedAt + TIME_BUDGET_MS + 5_000,
-        },
+        buildSyncConfig(taskId, startedAt + TIME_BUDGET_MS + 5_000),
       )
+      if (result.rejected) {
+        return NextResponse.json({ error: 'Corrida no autorizada para esta Task' }, { status: 403 })
+      }
       // 5xx → Apify reenvía el webhook (la ingesta es idempotente).
       return NextResponse.json(
         {
@@ -91,44 +85,42 @@ export async function POST(req: Request) {
           skipped: result.skipped,
           reason: result.reason,
           status: result.status,
+          kind: result.run_kind,
           new: result.posts_new,
           duplicates: result.posts_duplicate,
           updated: result.posts_updated,
           saved: result.posts_saved,
           geminiRequests: result.gemini_requests,
           backlog: result.backlog_pending,
+          recoveryLaunched: result.recovery_launched,
         },
         { status: result.retryable ? 503 : 200 },
       )
     } catch (error) {
-      // Solo llega aquí si ni siquiera se pudo registrar la corrida
-      // (Supabase caído): 503 para que Apify reintente.
+      // Supabase o Apify caídos antes de registrar la corrida: 503 para que
+      // Apify reintente.
       console.error('Error en webhook de Apify:', error instanceof Error ? error.message : error)
       return NextResponse.json({ error: 'No se pudo procesar el webhook' }, { status: 503 })
     }
   }
 
+  if (!testPayloadsAllowed()) {
+    return NextResponse.json({ error: 'Payload no soportado' }, { status: 400 })
+  }
+
+  // Modo de prueba manual (solo fuera de producción y con
+  // APIFY_ALLOW_TEST_PAYLOADS=1): { "items": [...] } o un post directo.
+  let posts: ApifyPost[] = []
+  if (Array.isArray(body?.items)) posts = body.items as ApifyPost[]
+  else if (typeof body?.text === 'string') posts = [body as ApifyPost]
+  if (posts.length === 0) {
+    return NextResponse.json({ success: true, message: 'No hay publicaciones que procesar', saved: 0 })
+  }
   try {
-    let posts: ApifyPost[] = []
-
-    if (Array.isArray(body?.items)) {
-      // Modo de prueba manual: { "items": [ {text, images, ...}, ... ] }
-      posts = body.items as ApifyPost[]
-    } else if (typeof body?.text === 'string') {
-      // Modo de prueba manual: un solo post directo en el body.
-      posts = [body as ApifyPost]
-    }
-
-    if (posts.length === 0) {
-      return NextResponse.json({ success: true, message: 'No hay publicaciones que procesar', saved: 0 })
-    }
-
-    // Modo de prueba manual (sin corrida de Apify): flujo directo.
-    const result = await processApifyPosts(posts, null, supabaseAdmin, geminiKey, {
+    const result = await processApifyPosts(posts.slice(0, 20), null, supabaseAdmin, geminiKey, {
       deadlineMs: Date.now() + TIME_BUDGET_MS,
     })
     const remaining = Math.max(posts.length - result.attempted, 0)
-
     return NextResponse.json({
       success: true,
       message: summarizeProcessResult(result, remaining),
