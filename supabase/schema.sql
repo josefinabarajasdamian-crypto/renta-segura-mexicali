@@ -68,13 +68,25 @@ drop policy if exists "property_images_public_read" on storage.objects;
 create policy "property_images_public_read" on storage.objects
   for select to anon, authenticated using (bucket_id = 'property-images');
 
+-- Solo usuarios con sesión pueden subir (las únicas pantallas que suben,
+-- /propiedad/nueva e /importar, ya exigen login) y solo pueden borrar lo
+-- que subieron ellos (owner = auth.uid()). El pipeline de Apify usa la
+-- service role, que no pasa por RLS. Antes anon podía subir y borrar
+-- cualquier archivo del bucket.
 drop policy if exists "property_images_public_insert" on storage.objects;
-create policy "property_images_public_insert" on storage.objects
-  for insert to anon, authenticated with check (bucket_id = 'property-images');
+drop policy if exists "property_images_insert_authenticated" on storage.objects;
+create policy "property_images_insert_authenticated" on storage.objects
+  for insert to authenticated
+  with check (
+    bucket_id = 'property-images'
+    and lower(storage.extension(name)) in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif')
+  );
 
 drop policy if exists "property_images_public_delete" on storage.objects;
-create policy "property_images_public_delete" on storage.objects
-  for delete to anon, authenticated using (bucket_id = 'property-images');
+drop policy if exists "property_images_delete_own" on storage.objects;
+create policy "property_images_delete_own" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'property-images' and owner = auth.uid());
 
 -- ============================================================
 -- Tabla: demands (Muro de Demandas)
@@ -289,9 +301,25 @@ create policy "demands_public_select" on public.demands
     or lower(auth.jwt() ->> 'email') = any (public.admin_emails())
   );
 
+-- Las demandas anónimas siguen permitidas (el formulario no exige login),
+-- pero ya no se puede falsificar el dueño ni los campos de importación, ni
+-- mandar textos gigantes. user_id debe ser null (anon) o el propio usuario.
 drop policy if exists "demands_public_insert" on public.demands;
 create policy "demands_public_insert" on public.demands
-  for insert to anon, authenticated with check (true);
+  for insert to anon, authenticated
+  with check (
+    (user_id is null or user_id = auth.uid())
+    and needs_review = false
+    and source is null
+    and source_url is null
+    and source_group is null
+    and posted_at is null
+    and char_length(name) <= 100
+    and char_length(message) <= 1000
+    and char_length(coalesce(budget, '')) <= 50
+    and char_length(zone) <= 100
+    and char_length(tenants) <= 10
+  );
 
 -- Permite aprobar/descartar solicitudes importadas (needs_review = true,
 -- sin dueño) desde la página de revisión, pero solo al operador del sitio
