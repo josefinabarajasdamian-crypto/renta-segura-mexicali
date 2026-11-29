@@ -321,6 +321,39 @@ create policy "demands_public_insert" on public.demands
     and char_length(tenants) <= 10
   );
 
+-- Freno anti-spam para demandas publicadas desde el cliente (la service
+-- role de Apify no pasa por aquí). RLS no puede contar filas, así que va en
+-- un trigger: máx. 10 por hora por usuario con sesión y 60 por hora en total
+-- de anónimos. El tope global anónimo es un compromiso: ante un ataque el
+-- formulario anónimo se bloquea, pero el muro no se inunda. Los usuarios con
+-- sesión siguen pudiendo publicar.
+create or replace function public.demands_throttle() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare recent int;
+begin
+  if auth.role() not in ('anon', 'authenticated') then
+    return new;
+  end if;
+  if new.user_id is not null then
+    select count(*) into recent from public.demands
+      where user_id = new.user_id and created_at > now() - interval '1 hour';
+    if recent >= 10 then
+      raise exception 'Demasiadas demandas publicadas, intenta más tarde.' using errcode = '54000';
+    end if;
+  else
+    select count(*) into recent from public.demands
+      where user_id is null and source is null and created_at > now() - interval '1 hour';
+    if recent >= 60 then
+      raise exception 'Demasiadas demandas anónimas, inicia sesión o intenta más tarde.' using errcode = '54000';
+    end if;
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists demands_throttle_trg on public.demands;
+create trigger demands_throttle_trg before insert on public.demands
+  for each row execute function public.demands_throttle();
+
 -- Permite aprobar/descartar solicitudes importadas (needs_review = true,
 -- sin dueño) desde la página de revisión, pero solo al operador del sitio
 -- — antes cualquier usuario logueado podía hacerlo.
