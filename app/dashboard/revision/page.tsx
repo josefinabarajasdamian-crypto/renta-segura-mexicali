@@ -1,5 +1,6 @@
 'use client'
 
+import { ApiError, apiFetchJson } from '@/lib/client-fetch'
 import { useMemo, useState } from 'react'
 import Link from 'next/link'
 import {
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Toast, useToast } from '@/components/ui/toast'
+import { SyncMonitor } from '@/components/dashboard/sync-monitor'
 import {
   usePendingReview,
   useImportBatches,
@@ -97,17 +99,17 @@ function ImportMeta({
 // respuesta ya no es JSON sino una página de error de Vercel — sin esto,
 // res.json() truena y el usuario ve el mensaje crudo de parseo en vez de
 // algo entendible.
-async function parseJsonResponse(res: Response): Promise<Record<string, unknown>> {
-  const raw = await res.text()
-  try {
-    return JSON.parse(raw)
-  } catch {
-    throw new Error(
-      res.ok
-        ? 'El servidor respondió con algo inesperado'
-        : `El servidor tardó demasiado o falló (HTTP ${res.status})`,
-    )
+// "TypeError: Failed to fetch" significa que la solicitud NO obtuvo
+// respuesta (red caída, bloqueador, sesión de Vercel/SSO, corte del
+// navegador), no un error del servidor: se explica en vez de mostrarlo crudo.
+function describeRequestError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message
+  if (err instanceof TypeError && /failed to fetch|load failed|networkerror/i.test(err.message)) {
+    return typeof navigator !== 'undefined' && navigator.onLine === false
+      ? 'Sin conexión a internet: la solicitud no salió del dispositivo.'
+      : 'No hubo respuesta del servidor (conexión interrumpida o bloqueada). Revisa tu conexión o desactiva bloqueadores y reintenta.'
   }
+  return err instanceof Error ? err.message : fallback
 }
 
 const inputClass =
@@ -360,16 +362,15 @@ export default function RevisionPage() {
   async function handleRunExtraction() {
     setRunningExtraction(true)
     try {
-      const res = await fetch('/api/apify/run', {
+      const data = await apiFetchJson<Record<string, unknown>>('/api/apify/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: fromDate || undefined, to: toDate || undefined }),
+        timeoutMs: 60_000,
       })
-      const data = await parseJsonResponse(res)
-      if (!res.ok) throw new Error((data?.error as string) || 'No se pudo iniciar la extracción')
       toast.show((data.message as string) || 'Extracción iniciada')
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : 'No se pudo iniciar la extracción')
+      toast.show(describeRequestError(err, 'No se pudo iniciar la extracción'))
     } finally {
       setRunningExtraction(false)
     }
@@ -378,12 +379,20 @@ export default function RevisionPage() {
   async function handleReprocess() {
     setReprocessing(true)
     try {
-      const res = await fetch('/api/apify/reprocess', { method: 'POST' })
-      const data = await parseJsonResponse(res)
-      if (!res.ok) throw new Error((data?.error as string) || 'No se pudo reprocesar la última extracción')
-      toast.show((data.message as string) || 'Extracción reprocesada')
+      // Hasta 8 tandas seguidas (~30 s c/u) mientras haya avance: vacía el
+      // rezago sin depender de nuevas extracciones de Apify.
+      let message = 'Cola procesada'
+      for (let round = 0; round < 8; round++) {
+        const data = await apiFetchJson<Record<string, unknown>>('/api/apify/reprocess', { method: 'POST', timeoutMs: 90_000 })
+        message = (data.message as string) || message
+        const backlog = Number(data.backlog_pending ?? data.backlog ?? 0)
+        const progressed = Number(data.posts_processed ?? 0) > 0
+        if (backlog === 0 || !progressed) break
+        toast.show(`Tanda ${round + 1}: ${message}`)
+      }
+      toast.show(message)
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : 'No se pudo reprocesar la última extracción')
+      toast.show(describeRequestError(err, 'No se pudo procesar la cola'))
     } finally {
       setReprocessing(false)
     }
@@ -517,14 +526,14 @@ export default function RevisionPage() {
             className="gap-1.5"
             disabled={reprocessing}
             onClick={handleReprocess}
-            title="Vuelve a procesar los posts de la última extracción sin volver a raspar Facebook (no gasta presupuesto de Apify)"
+            title="Clasifica las publicaciones ya extraídas que siguen en cola, sin volver a raspar Facebook (no gasta presupuesto de Apify)"
           >
             {reprocessing ? (
               <Loader2 className="size-3.5 animate-spin" />
             ) : (
               <RotateCcw className="size-3.5" />
             )}
-            Reprocesar última extracción
+            Procesar pendientes
           </Button>
         </div>
         {batchesWithPending.length > 0 && (
@@ -577,6 +586,7 @@ export default function RevisionPage() {
       </header>
 
       <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
+        <SyncMonitor />
         {error ? (
           <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-card py-12 text-center text-sm text-muted-foreground">
             <TriangleAlert className="size-5" />

@@ -494,3 +494,8 @@ create policy "tenant_reviews_select_authenticated" on public.tenant_reviews
 drop policy if exists "tenant_reviews_insert_own" on public.tenant_reviews;
 create policy "tenant_reviews_insert_own" on public.tenant_reviews
   for insert to authenticated with check (reviewer_id = auth.uid());
+
+-- ============================================================
+-- Extracción incremental de Apify (cola, checkpoints, historial, lock):
+-- ejecutar también supabase/migrations/20261128000000_apify_incremental_sync.sql
+-- ============================================================
