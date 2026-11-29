@@ -47,7 +47,7 @@ async function runDiagnostics(): Promise<DiagLine[]> {
         apify: 'Vercel → Apify',
       }
       for (const [k, v] of Object.entries(checks)) {
-        lines.push({ label: names[k] ?? k, ok: v.ok, detail: v.ok ? `${v.ms} ms` : (v.detail ?? 'falló') })
+        lines.push({ label: names[k] ?? k, ok: v.ok, detail: v.ok ? `${v.ms} ms` : (v.detail ?? 'falló sin detalle: revisa los problemas del esquema listados abajo') })
       }
       const env = (body?.env ?? {}) as Record<string, boolean>
       const missing = Object.entries(env).filter(([, present]) => !present).map(([k]) => k)

@@ -73,7 +73,11 @@ interface AdminLike {
   rpc(fn: string): PromiseLike<{ data: unknown; error: PostgrestLikeError | null }>
 }
 
-async function probeTable(admin: AdminLike, table: string, columns = 'id'): Promise<ProbeResult> {
+// Por defecto se sondea con '*': NO todas las tablas tienen columna `id`
+// (fb_group_checkpoints usa group_key y apify_sync_locks usa name). Sondear
+// `id` provocó un falso negativo (RS-004.1: 42703 "column apify_sync_locks.id
+// does not exist") sobre un esquema correcto.
+async function probeTable(admin: AdminLike, table: string, columns = '*'): Promise<ProbeResult> {
   try {
     // GET (no HEAD) con limit(0): valida existencia, columnas y permisos sin leer filas.
     const { error } = await admin.from(table).select(columns, { count: 'exact' }).limit(0)
@@ -117,7 +121,7 @@ export function evaluateStatusPayload(payload: SchemaStatusPayload | null | unde
   return { missing, insecure }
 }
 
-export type SchemaOverall = 'ok' | 'connectivity' | 'auth' | 'permissions' | 'schema_incomplete'
+export type SchemaOverall = 'ok' | 'connectivity' | 'auth' | 'permissions' | 'schema_incomplete' | 'unknown_error'
 
 export interface SchemaReport {
   ok: boolean
@@ -166,7 +170,10 @@ export async function checkSyncSchema(admin: AdminLike): Promise<SchemaReport> {
     instructions.push('Otorga acceso a service_role: `grant all on all tables in schema public to service_role;`')
   } else if (has('missing_table') || has('missing_column')) {
     status = 'schema_incomplete'
-    for (const [name, r] of Object.entries(tables)) if (r.kind === 'missing_table') problems.push(`Falta la tabla public.${name}.`)
+    for (const [name, r] of Object.entries(tables)) {
+      if (r.kind === 'missing_table') problems.push(`Falta la tabla public.${name}.`)
+      else if (r.kind === 'missing_column') problems.push(`public.${name} existe pero le faltan columnas esperadas (${r.detail ?? 'sin detalle'}).`)
+    }
     for (const [name, r] of Object.entries(columns)) {
       if (r.kind === 'missing_column' || r.kind === 'missing_table') problems.push(`Faltan columnas de la migración en public.${name}.`)
     }
@@ -175,6 +182,12 @@ export async function checkSyncSchema(admin: AdminLike): Promise<SchemaReport> {
       "Para saber si realmente falta, ejecuta: `select to_regclass('public.apify_sync_runs');` (NULL = falta aplicar; con nombre = solo caché desactualizada).",
       RELOAD_HINT,
     )
+  } else if (has('unknown')) {
+    status = 'unknown_error'
+    for (const [name, r] of [...Object.entries(tables), ...Object.entries(columns)]) {
+      if (r.kind === 'unknown') problems.push(`Error inesperado al consultar public.${name} (código ${r.code ?? 'n/d'}): ${r.detail ?? 'sin detalle'}.`)
+    }
+    instructions.push('Revisa los registros de Supabase (Logs → Postgres/API) con el código indicado.')
   }
 
   // Verificación profunda (funciones, RLS, índices, permisos) solo si las
@@ -216,6 +229,10 @@ export async function checkSyncSchema(admin: AdminLike): Promise<SchemaReport> {
       problems.push(`Falló la verificación profunda: ${err instanceof Error ? err.message.slice(0, 200) : 'error de red'}`)
     }
   }
+
+  // Invariante: nunca devolver un estado no-ok sin explicación (RS-004.1: el
+  // panel mostraba "falló" sin detalle).
+  if (status !== 'ok' && problems.length === 0) problems.push(`Esquema no verificado (estado: ${status}).`)
 
   return {
     ok: status === 'ok',

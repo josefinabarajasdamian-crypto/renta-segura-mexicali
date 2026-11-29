@@ -89,7 +89,7 @@ export async function GET() {
   const syncTables = {
     ok: schema.report?.ok === true,
     ms: schema.ms,
-    detail: schema.report ? (schema.report.problems[0] ?? undefined) : schema.detail,
+    detail: schema.report ? (schema.report.ok ? undefined : (schema.report.problems[0] ?? `Esquema no verificado (${schema.report.status})`)) : schema.detail,
   }
 
   return NextResponse.json({
