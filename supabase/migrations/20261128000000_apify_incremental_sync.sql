@@ -499,6 +499,15 @@ as $$
 declare
   v_id uuid;
 begin
+  -- Serializa por corrida ANTES de consultar o modificar la solicitud: dos
+  -- entregas simultáneas del mismo webhook no deben competir. Sin esto, la
+  -- perdedora (update ... for update skip locked) no encontraba la fila
+  -- que la ganadora tenía bloqueada y devolvía vacío (corrida manual
+  -- tratada como programada). Con el lock, la segunda espera al commit de
+  -- la primera y ve la solicitud ya vinculada. El lock es por apify_run_id,
+  -- así que corridas distintas no se bloquean entre sí (siguen disputándose
+  -- solicitudes con skip locked) y no hay orden de locks que pueda cruzarse.
+  perform pg_advisory_xact_lock(hashtextextended('resolve_import_request:' || p_apify_run_id, 0));
   select r.id into v_id from public.import_requests r where r.apify_run_id = p_apify_run_id;
   if v_id is null then
     update public.import_requests r

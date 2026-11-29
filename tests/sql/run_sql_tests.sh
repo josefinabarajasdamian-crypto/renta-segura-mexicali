@@ -63,6 +63,56 @@ linked=$($P -Atc "select count(*) from import_requests where apify_run_id='race-
   || { echo "FAIL carrera import_requests (linked=$linked)"; exit 1; }
 echo "ok - carrera manual: 2 webhooks simultáneos reclaman la MISMA solicitud una sola vez"
 
+# --- Estrés de concurrencia de resolve_import_request (RS-003.1) ---
+# STRESS_ITERATIONS (default 100) repeticiones de cada escenario. Cada sesión
+# corre con lock_timeout para que una espera indefinida falle en vez de
+# colgar la suite, y cualquier "deadlock" en stderr es un fallo.
+ITER=${STRESS_ITERATIONS:-100}
+STRESS_DIR=$(mktemp -d)
+resolve_call() { # $1 run id, $2 archivo de salida
+  PGOPTIONS='-c lock_timeout=5000' psql -q -v ON_ERROR_STOP=1 -d $DB -Atc "select id from resolve_import_request('$1', now() + interval '5 seconds', '2026-11-27', '{}')" > "$2" 2> "$2.err"
+}
+stress_fail() { echo "FAIL $1"; cat "$STRESS_DIR"/*.err 2>/dev/null | head -5; exit 1; }
+new_request() { $P -Atc "insert into import_requests (kind, status, requested_input) values ('manual','launching','{\"onlyPostsNewerThan\":\"2026-11-27\"}')" >/dev/null; }
+reset_requests() { $P -c "delete from import_requests where status = 'launching' or apify_run_id like 'stress-%'" >/dev/null; rm -f "$STRESS_DIR"/*; }
+
+# A) Mismo apify_run_id, 2 entregas simultáneas, 1 solicitud: ambas ven la MISMA.
+for i in $(seq 1 "$ITER"); do
+  reset_requests; new_request
+  resolve_call "stress-a-$i" "$STRESS_DIR/a1" & resolve_call "stress-a-$i" "$STRESS_DIR/a2" & wait
+  linked=$($P -Atc "select count(*) from import_requests where apify_run_id='stress-a-$i' and status='linked'")
+  [ "$linked" = "1" ] && [ -s "$STRESS_DIR/a1" ] && [ "$(cat "$STRESS_DIR/a1")" = "$(cat "$STRESS_DIR/a2")" ] \
+    || stress_fail "estrés A, iteración $i (linked=$linked r1=$(cat "$STRESS_DIR/a1") r2=$(cat "$STRESS_DIR/a2"))"
+done
+echo "ok - estrés A: $ITER iteraciones, mismo run id simultáneo, siempre la misma solicitud"
+
+# B) Run ids DISTINTOS, 1 solicitud: exactamente una corrida la reclama.
+for i in $(seq 1 "$ITER"); do
+  reset_requests; new_request
+  resolve_call "stress-b-$i-x" "$STRESS_DIR/b1" & resolve_call "stress-b-$i-y" "$STRESS_DIR/b2" & wait
+  linked=$($P -Atc "select count(*) from import_requests where apify_run_id like 'stress-b-$i-%' and status='linked'")
+  got=$(( $( [ -s "$STRESS_DIR/b1" ] && echo 1 || echo 0 ) + $( [ -s "$STRESS_DIR/b2" ] && echo 1 || echo 0 ) ))
+  [ "$linked" = "1" ] && [ "$got" = "1" ] || stress_fail "estrés B, iteración $i (linked=$linked recibieron=$got)"
+done
+echo "ok - estrés B: $ITER iteraciones, run ids distintos y 1 solicitud, solo una corrida la reclama"
+
+# C) Run ids distintos, 2 solicitudes: cada corrida reclama una distinta.
+for i in $(seq 1 "$ITER"); do
+  reset_requests; new_request; new_request
+  resolve_call "stress-c-$i-x" "$STRESS_DIR/c1" & resolve_call "stress-c-$i-y" "$STRESS_DIR/c2" & wait
+  linked=$($P -Atc "select count(*) from import_requests where apify_run_id like 'stress-c-$i-%' and status='linked'")
+  [ -s "$STRESS_DIR/c1" ] && [ -s "$STRESS_DIR/c2" ] && [ "$(cat "$STRESS_DIR/c1")" != "$(cat "$STRESS_DIR/c2")" ] && [ "$linked" = "2" ] \
+    || stress_fail "estrés C, iteración $i (linked=$linked)"
+done
+echo "ok - estrés C: $ITER iteraciones, run ids distintos y 2 solicitudes, cada una reclama una distinta"
+
+# Sin deadlocks, sin esperas por lock y sin locks consultivos colgados.
+grep -il "deadlock\|lock timeout" "$STRESS_DIR"/*.err 2>/dev/null && stress_fail "deadlock o lock timeout detectado"
+held=$($P -Atc "select count(*) from pg_locks where locktype='advisory' and pid <> pg_backend_pid()")
+[ "$held" = "0" ] || stress_fail "locks consultivos colgados ($held)"
+reset_requests; rm -rf "$STRESS_DIR"
+echo "ok - estrés: sin deadlocks, sin lock timeout, sin locks consultivos colgados"
+
 # Permisos con los privilegios por defecto de Supabase.
 for fn in "acquire_apify_sync_lock('x','y',1)" "purge_fb_scraped_posts_raw(30)" "ingest_fb_scraped_posts(null,'[]')"; do
   if $P -c "set role anon; select $fn" >/dev/null 2>&1; then echo "FAIL anon pudo ejecutar $fn"; exit 1; fi
