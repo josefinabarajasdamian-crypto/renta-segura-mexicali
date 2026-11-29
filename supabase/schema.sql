@@ -350,6 +350,11 @@ begin
   return new;
 end $$;
 
+-- Es función de trigger (SECURITY DEFINER): no debe poder invocarse por RPC
+-- (/rest/v1/rpc) con la anon key. El trigger sigue funcionando: el permiso
+-- de ejecución solo se comprueba al crear el trigger.
+revoke execute on function public.demands_throttle() from public, anon, authenticated;
+
 drop trigger if exists demands_throttle_trg on public.demands;
 create trigger demands_throttle_trg before insert on public.demands
   for each row execute function public.demands_throttle();
