@@ -579,6 +579,45 @@ begin
 end;
 $$;
 
+-- ------------------------------------------------------------
+-- Estado del esquema (solo lectura): lo usa /api/health para distinguir
+-- "migración pendiente", "permisos incorrectos" y "caché de PostgREST
+-- desactualizada" sin ejecutar ninguna función con efectos. No devuelve datos
+-- de filas.
+-- ------------------------------------------------------------
+create or replace function public.apify_sync_schema_status()
+returns jsonb
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select jsonb_build_object(
+    'migration', '20261128000000_apify_incremental_sync',
+    'tables', (
+      select jsonb_object_agg(t, jsonb_build_object(
+        'exists', to_regclass('public.' || t) is not null,
+        'rls', coalesce((select c.relrowsecurity from pg_class c where c.oid = to_regclass('public.' || t)), false)))
+      from unnest(array['apify_sync_runs', 'fb_group_checkpoints', 'fb_scraped_posts', 'apify_sync_locks']) as t),
+    'functions', (
+      select jsonb_object_agg(f, jsonb_build_object(
+        'exists', to_regprocedure('public.' || f) is not null,
+        'service_role', coalesce(
+          case when to_regprocedure('public.' || f) is not null and exists (select 1 from pg_roles where rolname = 'service_role')
+               then has_function_privilege('service_role', to_regprocedure('public.' || f), 'execute') end, false),
+        'client_roles', coalesce(
+          case when to_regprocedure('public.' || f) is not null then
+            (case when exists (select 1 from pg_roles where rolname = 'anon')
+                  then has_function_privilege('anon', to_regprocedure('public.' || f), 'execute') else false end)
+            or (case when exists (select 1 from pg_roles where rolname = 'authenticated')
+                  then has_function_privilege('authenticated', to_regprocedure('public.' || f), 'execute') else false end)
+          end, false)))
+      from unnest(array['begin_apify_sync_run(text,text)', 'acquire_apify_sync_lock(text,text,integer)', 'release_apify_sync_lock(text,text)', 'ingest_fb_scraped_posts(uuid,jsonb)', 'claim_fb_scraped_posts(text,integer,integer)', 'complete_fb_scraped_posts(text,jsonb,integer)', 'advance_fb_group_checkpoints(uuid,jsonb)', 'block_fb_group_recovery(text)', 'resolve_import_request(text,timestamptz,text,text[])', 'purge_fb_scraped_posts_raw(integer)', 'fail_fb_group_checkpoints(uuid,text[],text)', 'apify_sync_schema_status()']) as f),
+    'indexes', (
+      select jsonb_object_agg(i, to_regclass('public.' || i) is not null)
+      from unnest(array['import_requests_apify_run_id_unique', 'import_requests_launching_idx', 'import_requests_recovery_idx', 'properties_source_post_key_unique', 'demands_source_post_key_unique', 'apify_sync_runs_started_at_idx', 'fb_scraped_posts_fb_post_id_unique', 'fb_scraped_posts_canonical_url_idx', 'fb_scraped_posts_fingerprint_idx', 'fb_scraped_posts_queue_idx', 'fb_scraped_posts_group_idx']) as i)
+  )
+$$;
+
 -- ============================================================
 -- Seguridad: RLS + permisos
 -- ============================================================
@@ -613,7 +652,8 @@ begin
     'public.block_fb_group_recovery(text)',
     'public.resolve_import_request(text, timestamptz, text, text[])',
     'public.purge_fb_scraped_posts_raw(integer)',
-    'public.fail_fb_group_checkpoints(uuid, text[], text)'
+    'public.fail_fb_group_checkpoints(uuid, text[], text)',
+    'public.apify_sync_schema_status()'
   ] loop
     execute format('revoke all on function %s from public', fn);
     if exists (select 1 from pg_roles where rolname = 'anon') then

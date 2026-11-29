@@ -134,7 +134,7 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
 
     async backlog() {
       const [{ count, error }, oldest] = await Promise.all([
-        admin.from('fb_scraped_posts').select('id', { count: 'exact', head: true }).in('status', ['pending', 'processing']),
+        admin.from('fb_scraped_posts').select('id', { count: 'exact' }).in('status', ['pending', 'processing']).limit(0),
         admin
           .from('fb_scraped_posts')
           .select('first_seen_at')
@@ -166,10 +166,11 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
       const [{ count, error }, active] = await Promise.all([
         admin
           .from('import_requests')
-          .select('id', { count: 'exact', head: true })
+          .select('id', { count: 'exact' })
           .eq('kind', 'recovery')
           .neq('status', 'failed')
-          .gte('created_at', sinceIso),
+          .gte('created_at', sinceIso)
+          .limit(0),
         activeRecoveries(admin),
       ])
       if (error) fail('import_requests (uso)', error)

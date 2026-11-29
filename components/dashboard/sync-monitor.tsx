@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { Activity, ChevronDown, Loader2, RefreshCw, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { supabase } from '@/lib/supabase'
+import { ApiError, apiFetchJson, describeFailure } from '@/lib/client-fetch'
+import type { SchemaReport } from '@/lib/apify-sync/schema-check'
 import { cn } from '@/lib/utils'
 
 interface DiagLine {
@@ -29,18 +31,19 @@ async function runDiagnostics(): Promise<DiagLine[]> {
   })
   const t0 = performance.now()
   try {
-    const res = await fetch('/api/health', { cache: 'no-store', redirect: 'manual' })
-    const ms = Math.round(performance.now() - t0)
-    if (res.type === 'opaqueredirect') {
-      lines.push({ label: 'Navegador → Vercel (/api)', ok: false, detail: `redirección (protección de despliegue o sesión) en ${ms} ms` })
-    } else {
-      const body = await res.json().catch(() => null)
-      lines.push({ label: 'Navegador → Vercel (/api)', ok: res.ok, detail: `HTTP ${res.status} en ${ms} ms` })
+    {
+      const body = await apiFetchJson<{
+        checks?: Record<string, { ok: boolean; ms: number; detail?: string }>
+        env?: Record<string, boolean>
+        schema?: SchemaReport | null
+      }>('/api/health', { timeoutMs: 20_000 })
+      const ms = Math.round(performance.now() - t0)
+      lines.push({ label: 'Navegador → Vercel (/api)', ok: true, detail: `respuesta correcta en ${ms} ms` })
       const checks = (body?.checks ?? {}) as Record<string, { ok: boolean; ms: number; detail?: string }>
       const names: Record<string, string> = {
         supabaseRest: 'Vercel → Supabase (anon)',
         supabaseAdmin: 'Vercel → Supabase (service role)',
-        syncTables: 'Tablas de extracción (migración)',
+        syncTables: 'Esquema de extracción (migración)',
         apify: 'Vercel → Apify',
       }
       for (const [k, v] of Object.entries(checks)) {
@@ -48,18 +51,24 @@ async function runDiagnostics(): Promise<DiagLine[]> {
       }
       const env = (body?.env ?? {}) as Record<string, boolean>
       const missing = Object.entries(env).filter(([, present]) => !present).map(([k]) => k)
+      const schema = body?.schema
+      if (schema && !schema.ok) {
+        for (const p of schema.problems) lines.push({ label: 'Esquema: problema', ok: false, detail: p })
+        for (const i of schema.instructions) lines.push({ label: 'Qué hacer', ok: false, detail: i })
+      }
       if (body?.env) lines.push({ label: 'Variables de entorno', ok: missing.length === 0, detail: missing.length ? `faltan: ${missing.join(', ')}` : 'completas' })
     }
   } catch (err) {
+    const kind = err instanceof ApiError ? err.kind : 'network'
     lines.push({
       label: 'Navegador → Vercel (/api)',
       ok: false,
-      detail: `${err instanceof Error ? `${err.name}: ${err.message}` : 'error'} — la solicitud no obtuvo respuesta`,
+      detail: `${kind}: ${err instanceof ApiError ? err.message : describeFailure('network')}`,
     })
   }
   if (supabase) {
     const t1 = performance.now()
-    const { error } = await supabase.from('properties').select('id', { head: true, count: 'exact' }).limit(1)
+    const { error } = await supabase.from('properties').select('id', { count: 'exact' }).limit(0)
     lines.push({
       label: 'Navegador → Supabase (directo)',
       ok: !error,
@@ -207,13 +216,11 @@ export function SyncMonitor() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await fetch('/api/apify/sync-status', { cache: 'no-store' })
-      const body = await res.json()
-      if (!res.ok) throw new Error(body?.error || 'No se pudo cargar el estado')
-      setData(body as SyncStatus)
+      const body = await apiFetchJson<SyncStatus>('/api/apify/sync-status', { timeoutMs: 20_000 })
+      setData(body)
       setError(null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo cargar el estado')
+      setError(err instanceof ApiError ? err.message : 'No se pudo cargar el estado')
     } finally {
       setLoading(false)
     }

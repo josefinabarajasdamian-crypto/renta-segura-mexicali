@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server'
 import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { resolveApifyTaskId } from '@/lib/apify-sync/adapters'
+import { classifyPostgrestError, SYNC_MIGRATION } from '@/lib/apify-sync/schema-check'
 
 // Supervisión de la extracción incremental (solo operador). Nunca devuelve
 // fb_scraped_posts.raw (datos personales): solo conteos y metadatos.
@@ -81,8 +82,8 @@ export async function GET() {
   const {
     data: { user },
   } = await supabase.auth.getUser()
-  if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
-  if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado' }, { status: 403 })
+  if (!user) return NextResponse.json({ error: 'Sesión expirada', code: 'no_session' }, { status: 401 })
+  if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
 
   const admin = supabaseAdmin
   const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
@@ -115,21 +116,31 @@ export async function GET() {
       .maybeSingle(),
     admin
       .from('import_requests')
-      .select('id', { count: 'exact', head: true })
+      .select('id', { count: 'exact' })
       .eq('kind', 'recovery')
       .in('status', ['launching', 'linked'])
-      .is('completed_at', null),
+      .is('completed_at', null)
+      .limit(0),
     nextScheduledRun(),
     ...QUEUE_STATUSES.map((status) =>
-      admin.from('fb_scraped_posts').select('id', { count: 'exact', head: true }).eq('status', status),
+      admin.from('fb_scraped_posts').select('id', { count: 'exact' }).eq('status', status).limit(0),
     ),
   ])
 
   const firstError = [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, ...queueCounts].find((r) => r.error)?.error
   if (firstError) {
-    // Probablemente falta ejecutar la migración.
+    const kind = classifyPostgrestError(firstError)
+    if (kind === 'missing_table' || kind === 'missing_column' || kind === 'missing_function') {
+      return NextResponse.json(
+        {
+          error: `Falta aplicar la migración ${SYNC_MIGRATION.id} (o recargar la caché de PostgREST). Abre el diagnóstico del panel para ver los pasos.`,
+          code: 'schema_incomplete',
+        },
+        { status: 503 },
+      )
+    }
     return NextResponse.json(
-      { error: `No se pudo leer el estado de la extracción: ${firstError.message}` },
+      { error: `No se pudo leer el estado de la extracción (${kind}).`, code: kind },
       { status: 500 },
     )
   }

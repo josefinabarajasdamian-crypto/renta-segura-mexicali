@@ -1,5 +1,6 @@
 'use client'
 
+import { ApiError, apiFetchJson } from '@/lib/client-fetch'
 import { useMemo, useState } from 'react'
 import Link from 'next/link'
 import {
@@ -98,23 +99,11 @@ function ImportMeta({
 // respuesta ya no es JSON sino una página de error de Vercel — sin esto,
 // res.json() truena y el usuario ve el mensaje crudo de parseo en vez de
 // algo entendible.
-async function parseJsonResponse(res: Response): Promise<Record<string, unknown>> {
-  const raw = await res.text()
-  try {
-    return JSON.parse(raw)
-  } catch {
-    throw new Error(
-      res.ok
-        ? 'El servidor respondió con algo inesperado'
-        : `El servidor tardó demasiado o falló (HTTP ${res.status})`,
-    )
-  }
-}
-
 // "TypeError: Failed to fetch" significa que la solicitud NO obtuvo
 // respuesta (red caída, bloqueador, sesión de Vercel/SSO, corte del
 // navegador), no un error del servidor: se explica en vez de mostrarlo crudo.
 function describeRequestError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message
   if (err instanceof TypeError && /failed to fetch|load failed|networkerror/i.test(err.message)) {
     return typeof navigator !== 'undefined' && navigator.onLine === false
       ? 'Sin conexión a internet: la solicitud no salió del dispositivo.'
@@ -373,13 +362,12 @@ export default function RevisionPage() {
   async function handleRunExtraction() {
     setRunningExtraction(true)
     try {
-      const res = await fetch('/api/apify/run', {
+      const data = await apiFetchJson<Record<string, unknown>>('/api/apify/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: fromDate || undefined, to: toDate || undefined }),
+        timeoutMs: 60_000,
       })
-      const data = await parseJsonResponse(res)
-      if (!res.ok) throw new Error((data?.error as string) || 'No se pudo iniciar la extracción')
       toast.show((data.message as string) || 'Extracción iniciada')
     } catch (err) {
       toast.show(describeRequestError(err, 'No se pudo iniciar la extracción'))
@@ -395,9 +383,7 @@ export default function RevisionPage() {
       // rezago sin depender de nuevas extracciones de Apify.
       let message = 'Cola procesada'
       for (let round = 0; round < 8; round++) {
-        const res = await fetch('/api/apify/reprocess', { method: 'POST' })
-        const data = await parseJsonResponse(res)
-        if (!res.ok) throw new Error((data?.error as string) || 'No se pudo procesar la cola')
+        const data = await apiFetchJson<Record<string, unknown>>('/api/apify/reprocess', { method: 'POST', timeoutMs: 90_000 })
         message = (data.message as string) || message
         const backlog = Number(data.backlog_pending ?? data.backlog ?? 0)
         const progressed = Number(data.posts_processed ?? 0) > 0

@@ -15,9 +15,61 @@ $P -f tests/sql/supabase_env.sql
 $P -f supabase/schema.sql 2>&1 | grep -v "NOTICE" || true
 $P -c "select 1 from public.properties limit 0" >/dev/null
 echo "ok - schema.sql actual aplicado"
+
+# --- Conservación de registros existentes (RS-003.2) ---
+# Datos "de producción" sembrados ANTES de la migración; su huella debe ser
+# idéntica después (la migración solo agrega columnas/tablas).
+$P -q -c "insert into properties (title, price, description, needs_review) values ('Casa legacy 1', 5000, 'legacy-desc-1', false), ('Casa legacy 2', 6500, 'legacy-desc-2', true)" \
+   -c "insert into demands (message, name, budget) values ('legacy demanda 1', 'Ana', '5000'), ('legacy demanda 2', 'Luis', '6000')" \
+   -c "insert into import_requests (from_date, to_date) values ('2026-10-01', '2026-10-31')" >/dev/null
+fp() { $P -Atc "select md5(coalesce((select string_agg(id::text||title||price::text||coalesce(description,'')||needs_review::text, ',' order by id) from properties),'')
+  || coalesce((select string_agg(id::text||message||name||coalesce(budget,''), ',' order by id) from demands),'')
+  || coalesce((select string_agg(id::text||coalesce(from_date::text,'')||coalesce(to_date::text,''), ',' order by id) from import_requests),''))"; }
+FP_BEFORE=$(fp)
+ROWS_BEFORE=$($P -Atc "select (select count(*) from properties)||'/'||(select count(*) from demands)||'/'||(select count(*) from import_requests)")
+
+# Antes de la migración el estado del esquema NO existe (el panel debe poder detectarlo).
+[ "$($P -Atc "select to_regclass('public.apify_sync_runs') is null")" = "t" ] || { echo "FAIL apify_sync_runs ya existía antes de la migración"; exit 1; }
+echo "ok - antes de migrar: apify_sync_runs no existe (to_regclass es NULL, como en el entorno con el error)"
+
 $P -f $MIG >/dev/null 2>&1 || $P -f $MIG
+FP_AFTER=$(fp)
+ROWS_AFTER=$($P -Atc "select (select count(*) from properties)||'/'||(select count(*) from demands)||'/'||(select count(*) from import_requests)")
+[ "$FP_BEFORE" = "$FP_AFTER" ] && [ "$ROWS_BEFORE" = "$ROWS_AFTER" ] || { echo "FAIL la migración alteró registros existentes ($ROWS_BEFORE -> $ROWS_AFTER)"; exit 1; }
+echo "ok - migración conserva registros existentes ($ROWS_AFTER properties/demands/import_requests, huella idéntica)"
+# Filas antiguas reciben los defaults de las columnas nuevas.
+[ "$($P -Atc "select count(*) from import_requests where kind='manual' and status='linked' and apify_run_id is null")" = "1" ] \
+  || { echo "FAIL defaults de import_requests"; exit 1; }
+echo "ok - solicitudes antiguas de import_requests quedan como manual/linked"
 $P -f $MIG >/dev/null 2>&1 || { echo "FAIL migración no idempotente"; $P -f $MIG; exit 1; }
 echo "ok - migración aplicada dos veces (idempotente)"
+
+# --- apify_sync_schema_status(): verde con la migración, rojo si falta algo ---
+status_problems() { $P -Atc "set role service_role; select
+  (select count(*) from jsonb_each(s->'tables') e where not (e.value->>'exists')::boolean or not (e.value->>'rls')::boolean)
+ + (select count(*) from jsonb_each(s->'functions') e where not (e.value->>'exists')::boolean or not (e.value->>'service_role')::boolean or (e.value->>'client_roles')::boolean)
+ + (select count(*) from jsonb_each(s->'indexes') e where not e.value::text::boolean)
+ from (select public.apify_sync_schema_status() as s) x"; }
+[ "$(status_problems | tail -1)" = "0" ] || { echo "FAIL apify_sync_schema_status reporta problemas con la migración completa"; exit 1; }
+[ "$($P -Atc "select jsonb_object_keys(public.apify_sync_schema_status()->'tables')" | wc -l)" = "4" ] || { echo "FAIL tablas del status"; exit 1; }
+echo "ok - apify_sync_schema_status(): 4 tablas con RLS, 12 funciones (solo service_role) e índices presentes"
+for role in anon authenticated; do
+  if $P -c "set role $role; select public.apify_sync_schema_status()" >/dev/null 2>&1; then echo "FAIL $role pudo ejecutar apify_sync_schema_status"; exit 1; fi
+done
+echo "ok - apify_sync_schema_status(): anon/authenticated denegados"
+# Falso verde imposible: si falta un índice, una función o la RLS, el status lo delata.
+$P -c "drop index public.fb_scraped_posts_group_idx" >/dev/null
+[ "$(status_problems | tail -1)" = "1" ] || { echo "FAIL el status no detectó el índice ausente"; exit 1; }
+$P -c "alter table public.apify_sync_locks disable row level security" >/dev/null
+[ "$(status_problems | tail -1)" = "2" ] || { echo "FAIL el status no detectó RLS desactivada"; exit 1; }
+$P -c "grant execute on function public.purge_fb_scraped_posts_raw(integer) to anon" >/dev/null
+[ "$(status_problems | tail -1)" = "3" ] || { echo "FAIL el status no detectó permiso indebido a anon"; exit 1; }
+$P -c "drop function public.claim_fb_scraped_posts(text, integer, integer)" >/dev/null
+[ "$(status_problems | tail -1)" = "4" ] || { echo "FAIL el status no detectó la función ausente"; exit 1; }
+echo "ok - apify_sync_schema_status() detecta índice ausente, RLS desactivada, permiso indebido y función ausente"
+$P -f $MIG >/dev/null 2>&1 || { echo "FAIL re-aplicar la migración no reparó el esquema"; $P -f $MIG; exit 1; }
+[ "$(status_problems | tail -1)" = "0" ] || { echo "FAIL el esquema no quedó reparado"; exit 1; }
+echo "ok - re-aplicar la migración (idempotente) repara el esquema y el status vuelve a 0 problemas"
 $P -f tests/sql/assertions.sql 2>&1 | sed -n 's/.*NOTICE:  //p'
 $P -f tests/sql/assertions_rs002.sql 2>&1 | sed -n 's/.*NOTICE:  //p'
 
@@ -135,6 +187,12 @@ echo "ok - RLS: admin ve historial ($a), otro usuario 0, anon 0, cola con datos 
 $P -f supabase/manual/backup_apify_sync.sql >/dev/null 2>&1
 SUF=$($P -Atc "select substring(table_name from 'fb_scraped_posts_(.*)') from information_schema.tables where table_schema='apify_backup' and table_name like 'fb_scraped_posts_%' order by 1 desc limit 1")
 [ -n "$SUF" ] || { echo "FAIL respaldo no creado"; exit 1; }
+$P -f supabase/manual/verify_backup_apify_sync.sql 2>&1 | grep -q "Respaldo $SUF verificado" || { echo "FAIL verificación del respaldo"; $P -f supabase/manual/verify_backup_apify_sync.sql; exit 1; }
+echo "ok - verify_backup_apify_sync.sql confirma conteo y huella del respaldo"
+$P -c "insert into demands (message, name) values ('posterior al respaldo', 'x')" >/dev/null
+if $P -f supabase/manual/verify_backup_apify_sync.sql >/dev/null 2>&1; then echo "FAIL la verificación no detectó que el respaldo difiere del vivo"; exit 1; fi
+$P -c "delete from demands where message = 'posterior al respaldo'" >/dev/null
+echo "ok - verify_backup_apify_sync.sql detecta un respaldo desactualizado"
 before=$($P -Atc "select count(*) from fb_scraped_posts")
 $P -c "delete from fb_scraped_posts where id = (select id from fb_scraped_posts order by first_seen_at limit 1)" >/dev/null
 sed "s/CAMBIAR_SUFIJO'/$SUF'/; s/if v_suffix = '$SUF'/if v_suffix = 'CAMBIAR_SUFIJO'/" supabase/manual/restore_apify_sync.sql > /tmp/restore.sql

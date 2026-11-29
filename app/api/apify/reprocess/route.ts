@@ -46,10 +46,10 @@ export async function POST() {
     data: { user },
   } = await supabase.auth.getUser()
   if (!user) {
-    return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
+    return NextResponse.json({ error: 'Sesión expirada', code: 'no_session' }, { status: 401 })
   }
   if (!isAdminEmail(user.email)) {
-    return NextResponse.json({ error: 'No autorizado' }, { status: 403 })
+    return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
   }
 
   const geminiKey = process.env.GEMINI_API_KEY

@@ -3,6 +3,7 @@ import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin } from '@/lib/supabase-admin'
+import { checkSyncSchema, type SchemaReport } from '@/lib/apify-sync/schema-check'
 
 // Diagnóstico de conectividad desde el SERVIDOR (solo operador). Junto con
 // la prueba que hace el navegador en el panel, permite ubicar en qué tramo
@@ -38,8 +39,8 @@ export async function GET() {
   const {
     data: { user },
   } = await supabase.auth.getUser()
-  if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
-  if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado' }, { status: 403 })
+  if (!user) return NextResponse.json({ error: 'Sesión expirada', code: 'no_session' }, { status: 401 })
+  if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
 
   const env = Object.fromEntries(
     [
@@ -54,21 +55,24 @@ export async function GET() {
     ].map((k) => [k, Boolean(process.env[k])]),
   )
 
-  const [supabaseRest, supabaseAdminCheck, syncTables, apify] = await Promise.all([
+  // GET con limit(0), nunca HEAD: una petición HEAD a una tabla inexistente
+  // devuelve 404 sin cuerpo y postgrest-js la trata como éxito (falso positivo).
+  const [supabaseRest, supabaseAdminCheck, schema, apify] = await Promise.all([
     timed(async () => {
-      const { error } = await supabase.from('properties').select('id', { head: true, count: 'exact' }).limit(1)
+      const { error } = await supabase.from('properties').select('id', { count: 'exact' }).limit(0)
       if (error) throw new Error(error.message)
     }),
     timed(async () => {
       if (!supabaseAdmin) throw new Error('SUPABASE_SERVICE_ROLE_KEY ausente')
-      const { error } = await supabaseAdmin.from('import_requests').select('id', { head: true }).limit(1)
+      const { error } = await supabaseAdmin.from('import_requests').select('id', { count: 'exact' }).limit(0)
       if (error) throw new Error(error.message)
     }),
-    timed(async () => {
-      if (!supabaseAdmin) throw new Error('SUPABASE_SERVICE_ROLE_KEY ausente')
-      const { error } = await supabaseAdmin.from('apify_sync_runs').select('id', { head: true }).limit(1)
-      if (error) throw new Error(`${error.message} (¿falta ejecutar la migración?)`)
-    }),
+    (async (): Promise<{ ms: number; report: SchemaReport | null; detail?: string }> => {
+      const t0 = Date.now()
+      if (!supabaseAdmin) return { ms: 0, report: null, detail: 'SUPABASE_SERVICE_ROLE_KEY ausente' }
+      const report = await checkSyncSchema(supabaseAdmin)
+      return { ms: Date.now() - t0, report }
+    })(),
     timed(async () => {
       if (!process.env.APIFY_TOKEN) throw new Error('APIFY_TOKEN ausente')
       const res = await fetch('https://api.apify.com/v2/users/me', {
@@ -80,11 +84,20 @@ export async function GET() {
     }),
   ])
 
+  // syncTables mantiene la forma anterior (ok/ms/detail) para el panel, pero
+  // ahora es verdadero solo si TODO el esquema requerido está presente.
+  const syncTables = {
+    ok: schema.report?.ok === true,
+    ms: schema.ms,
+    detail: schema.report ? (schema.report.problems[0] ?? undefined) : schema.detail,
+  }
+
   return NextResponse.json({
     vercelEnv: process.env.VERCEL_ENV ?? null,
     region: process.env.VERCEL_REGION ?? null,
     supabaseHost: new URL(supabaseUrl).host,
     env,
     checks: { supabaseRest, supabaseAdmin: supabaseAdminCheck, syncTables, apify },
+    schema: schema.report,
   })
 }
