@@ -25,6 +25,7 @@ import { WhatsAppCta } from '@/components/whatsapp-cta'
 import { getPropertyById, type Property } from '@/lib/store'
 import { SupabaseNotConfiguredError } from '@/lib/store'
 import { usePublicProfile } from '@/lib/auth'
+import { formatPublished } from '@/lib/dates'
 
 const ownerRoleLabels: Record<string, string> = {
   propietario: 'Propietario',
@@ -147,6 +148,7 @@ export default function PropertyDetailPage() {
             {p.title}
           </h1>
           <p className="text-sm text-muted-foreground">{p.location}</p>
+          <p className="text-xs text-muted-foreground">Publicado: {formatPublished(p)}</p>
         </div>
 
         {/* Gallery */}

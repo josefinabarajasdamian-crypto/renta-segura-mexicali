@@ -1,6 +1,7 @@
 import { Wallet, MapPin, Users, UserRound, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { formatRelativeTime, type Demand } from '@/lib/store'
+import type { Demand } from '@/lib/store'
+import { formatPublished } from '@/lib/dates'
 
 function initials(name: string) {
   return name
@@ -20,7 +21,7 @@ export function DemandCard({ demand, isAgent }: { demand: Demand; isAgent?: bool
         </span>
         <div className="min-w-0">
           <p className="truncate text-sm font-semibold text-foreground">{demand.name}</p>
-          <p className="text-xs text-muted-foreground">{formatRelativeTime(demand.createdAt)}</p>
+          <p className="text-xs text-muted-foreground">{formatPublished(demand)}</p>
         </div>
       </div>
 
