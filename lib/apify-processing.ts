@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { toRoomCount } from './apify-sync/field-sanitizers'
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
 const PROPERTY_IMAGES_BUCKET = 'property-images'
@@ -472,8 +473,8 @@ export async function processApifyPosts(
           images: uploadedUrls,
           whatsapp: (parsed.phone || '').replace(/\D/g, ''),
           cooling_type: parsed.AC_type,
-          bedrooms: parsed.bedrooms,
-          bathrooms: parsed.bathrooms,
+          bedrooms: toRoomCount(parsed.bedrooms),
+          bathrooms: toRoomCount(parsed.bathrooms),
           pets_policy: parsed.allowsPets ? 'Cualquier mascota' : 'No acepta',
           tags: [],
           status: 'Disponible',
@@ -587,8 +588,8 @@ async function updateExistingFromPost(
           location: `${parsed.zone || 'Mexicali'}, Mexicali`,
           whatsapp: (parsed.phone || '').replace(/\D/g, ''),
           cooling_type: parsed.AC_type,
-          bedrooms: parsed.bedrooms,
-          bathrooms: parsed.bathrooms,
+          bedrooms: toRoomCount(parsed.bedrooms),
+          bathrooms: toRoomCount(parsed.bathrooms),
           pets_policy: parsed.allowsPets ? 'Cualquier mascota' : 'No acepta',
           description: post.text || null,
         }
