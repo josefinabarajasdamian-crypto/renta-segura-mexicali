@@ -3,6 +3,7 @@ import { BadgeCheck, MapPin, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { Property } from '@/lib/store'
 import type { PublicProfile } from '@/lib/auth'
+import { formatPublished } from '@/lib/dates'
 
 function ownerInitials(name: string) {
   return name
@@ -76,6 +77,7 @@ export function PropertyCard({ property, owner }: { property: Property; owner?: 
             <MapPin className="size-3.5" />
             {property.location}
           </p>
+          <p className="mt-0.5 text-xs text-muted-foreground">Publicado: {formatPublished(property)}</p>
         </div>
 
         {owner?.fullName && (
