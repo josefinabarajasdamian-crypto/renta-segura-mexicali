@@ -26,6 +26,9 @@ create table if not exists auth.users (
 create or replace function auth.jwt() returns jsonb language sql stable as $$
   select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb
 $$;
+create or replace function auth.role() returns text language sql stable as $$
+  select coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), nullif(auth.jwt() ->> 'role', ''))
+$$;
 create or replace function auth.uid() returns uuid language sql stable as $$
   select nullif(auth.jwt() ->> 'sub', '')::uuid
 $$;
@@ -34,7 +37,14 @@ grant execute on all functions in schema auth to anon, authenticated, service_ro
 create schema if not exists storage;
 grant usage on schema storage to anon, authenticated, service_role;
 create table if not exists storage.buckets (id text primary key, name text, public boolean default false);
-create table if not exists storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+create table if not exists storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text, owner uuid);
+-- Como en Supabase: extensión del nombre de archivo (la usa la política de subida de property-images).
+create or replace function storage.extension(name text) returns text language plpgsql immutable as $$
+declare parts text[];
+begin
+  parts := string_to_array(name, '.');
+  return parts[array_length(parts, 1)];
+end $$;
 alter table storage.objects enable row level security;
 
 do $$ begin

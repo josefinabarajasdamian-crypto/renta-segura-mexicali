@@ -68,13 +68,25 @@ drop policy if exists "property_images_public_read" on storage.objects;
 create policy "property_images_public_read" on storage.objects
   for select to anon, authenticated using (bucket_id = 'property-images');
 
+-- Solo usuarios con sesión pueden subir (las únicas pantallas que suben,
+-- /propiedad/nueva e /importar, ya exigen login) y solo pueden borrar lo
+-- que subieron ellos (owner = auth.uid()). El pipeline de Apify usa la
+-- service role, que no pasa por RLS. Antes anon podía subir y borrar
+-- cualquier archivo del bucket.
 drop policy if exists "property_images_public_insert" on storage.objects;
-create policy "property_images_public_insert" on storage.objects
-  for insert to anon, authenticated with check (bucket_id = 'property-images');
+drop policy if exists "property_images_insert_authenticated" on storage.objects;
+create policy "property_images_insert_authenticated" on storage.objects
+  for insert to authenticated
+  with check (
+    bucket_id = 'property-images'
+    and lower(storage.extension(name)) in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif')
+  );
 
 drop policy if exists "property_images_public_delete" on storage.objects;
-create policy "property_images_public_delete" on storage.objects
-  for delete to anon, authenticated using (bucket_id = 'property-images');
+drop policy if exists "property_images_delete_own" on storage.objects;
+create policy "property_images_delete_own" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'property-images' and owner = auth.uid());
 
 -- ============================================================
 -- Tabla: demands (Muro de Demandas)
@@ -289,9 +301,63 @@ create policy "demands_public_select" on public.demands
     or lower(auth.jwt() ->> 'email') = any (public.admin_emails())
   );
 
+-- Las demandas anónimas siguen permitidas (el formulario no exige login),
+-- pero ya no se puede falsificar el dueño ni los campos de importación, ni
+-- mandar textos gigantes. user_id debe ser null (anon) o el propio usuario.
 drop policy if exists "demands_public_insert" on public.demands;
 create policy "demands_public_insert" on public.demands
-  for insert to anon, authenticated with check (true);
+  for insert to anon, authenticated
+  with check (
+    (user_id is null or user_id = auth.uid())
+    and needs_review = false
+    and source is null
+    and source_url is null
+    and source_group is null
+    and posted_at is null
+    and char_length(name) <= 100
+    and char_length(message) <= 1000
+    and char_length(coalesce(budget, '')) <= 50
+    and char_length(zone) <= 100
+    and char_length(tenants) <= 10
+  );
+
+-- Freno anti-spam para demandas publicadas desde el cliente (la service
+-- role de Apify no pasa por aquí). RLS no puede contar filas, así que va en
+-- un trigger: máx. 10 por hora por usuario con sesión y 60 por hora en total
+-- de anónimos. El tope global anónimo es un compromiso: ante un ataque el
+-- formulario anónimo se bloquea, pero el muro no se inunda. Los usuarios con
+-- sesión siguen pudiendo publicar.
+create or replace function public.demands_throttle() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare recent int;
+begin
+  if auth.role() not in ('anon', 'authenticated') then
+    return new;
+  end if;
+  if new.user_id is not null then
+    select count(*) into recent from public.demands
+      where user_id = new.user_id and created_at > now() - interval '1 hour';
+    if recent >= 10 then
+      raise exception 'Demasiadas demandas publicadas, intenta más tarde.' using errcode = '54000';
+    end if;
+  else
+    select count(*) into recent from public.demands
+      where user_id is null and source is null and created_at > now() - interval '1 hour';
+    if recent >= 60 then
+      raise exception 'Demasiadas demandas anónimas, inicia sesión o intenta más tarde.' using errcode = '54000';
+    end if;
+  end if;
+  return new;
+end $$;
+
+-- Es función de trigger (SECURITY DEFINER): no debe poder invocarse por RPC
+-- (/rest/v1/rpc) con la anon key. El trigger sigue funcionando: el permiso
+-- de ejecución solo se comprueba al crear el trigger.
+revoke execute on function public.demands_throttle() from public, anon, authenticated;
+
+drop trigger if exists demands_throttle_trg on public.demands;
+create trigger demands_throttle_trg before insert on public.demands
+  for each row execute function public.demands_throttle();
 
 -- Permite aprobar/descartar solicitudes importadas (needs_review = true,
 -- sin dueño) desde la página de revisión, pero solo al operador del sitio
