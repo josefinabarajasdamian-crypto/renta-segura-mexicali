@@ -49,3 +49,33 @@ test('fecha inválida en ambos campos → cadena vacía (nunca "Hace NaN días")
   assert.equal(formatPublished({ postedAt: 'x', createdAt: 'y' }, NOW), '')
   assert.equal(formatRelativeTime('basura', NOW), '')
 })
+
+import { sortByPublicationDesc } from '../lib/dates.ts'
+
+test('ORDEN: primero la publicación más reciente según la fecha de Facebook, no la de importación', () => {
+  const items = [
+    { id: 'vieja-importada-hoy', postedAt: ago(20 * D), createdAt: ago(1 * MIN) },
+    { id: 'reciente', postedAt: ago(2 * H), createdAt: ago(3 * H) },
+    { id: 'sin-fecha-facebook', createdAt: ago(5 * H) },
+    { id: 'media', postedAt: ago(3 * D), createdAt: ago(2 * MIN) },
+  ]
+  assert.deepEqual(sortByPublicationDesc(items).map((i) => i.id), ['reciente', 'sin-fecha-facebook', 'media', 'vieja-importada-hoy'])
+})
+
+test('ORDEN: no modifica el arreglo original y desempata por fecha de creación', () => {
+  const items = [
+    { id: 'a', postedAt: ago(1 * H), createdAt: ago(10 * MIN) },
+    { id: 'b', postedAt: ago(1 * H), createdAt: ago(5 * MIN) },
+  ]
+  const copy = [...items]
+  assert.deepEqual(sortByPublicationDesc(items).map((i) => i.id), ['b', 'a'])
+  assert.deepEqual(items, copy)
+})
+
+test('ORDEN: fechas inválidas no rompen el ordenamiento (quedan al final)', () => {
+  const items = [
+    { id: 'rota', postedAt: 'x', createdAt: 'y' },
+    { id: 'ok', createdAt: ago(1 * H) },
+  ]
+  assert.deepEqual(sortByPublicationDesc(items).map((i) => i.id), ['ok', 'rota'])
+})

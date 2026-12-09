@@ -1,5 +1,7 @@
 'use client'
 
+import { sortByPublicationDesc } from './dates'
+import { ensureUpdated } from './approval'
 import { useEffect, useState } from 'react'
 import { supabase, isSupabaseConfigured } from '@/lib/supabase'
 
@@ -211,7 +213,7 @@ export async function getProperties(): Promise<Property[]> {
     .eq('needs_review', false)
     .order('created_at', { ascending: false })
   if (error) throw error
-  return (data as PropertyRow[]).map(rowToProperty)
+  return sortByPublicationDesc((data as PropertyRow[]).map(rowToProperty))
 }
 
 export async function getPropertiesByOwner(userId: string): Promise<Property[]> {
@@ -266,7 +268,7 @@ export async function getPendingProperties(): Promise<Property[]> {
     .eq('needs_review', true)
     .order('created_at', { ascending: false })
   if (error) throw error
-  return (data as PropertyRow[]).map(rowToProperty)
+  return sortByPublicationDesc((data as PropertyRow[]).map(rowToProperty))
 }
 
 export async function approveProperty(
@@ -274,7 +276,7 @@ export async function approveProperty(
   overrides: { title: string; price: number | null; zone: string },
 ): Promise<void> {
   const client = requireClient()
-  const { error } = await client
+  const { data, error } = await client
     .from('properties')
     .update({
       needs_review: false,
@@ -283,7 +285,9 @@ export async function approveProperty(
       zone: overrides.zone,
     })
     .eq('id', id)
+    .select('id')
   if (error) throw error
+  ensureUpdated(data, 'la propiedad')
 }
 
 export async function getPendingDemands(): Promise<Demand[]> {
@@ -294,13 +298,14 @@ export async function getPendingDemands(): Promise<Demand[]> {
     .eq('needs_review', true)
     .order('created_at', { ascending: false })
   if (error) throw error
-  return (data as DemandRow[]).map(rowToDemand)
+  return sortByPublicationDesc((data as DemandRow[]).map(rowToDemand))
 }
 
 export async function approveDemand(id: string): Promise<void> {
   const client = requireClient()
-  const { error } = await client.from('demands').update({ needs_review: false }).eq('id', id)
+  const { data, error } = await client.from('demands').update({ needs_review: false }).eq('id', id).select('id')
   if (error) throw error
+  ensureUpdated(data, 'la solicitud')
 }
 
 export async function deleteDemand(id: string): Promise<void> {
@@ -317,7 +322,7 @@ export async function getDemands(): Promise<Demand[]> {
     .eq('needs_review', false)
     .order('created_at', { ascending: false })
   if (error) throw error
-  return (data as DemandRow[]).map(rowToDemand)
+  return sortByPublicationDesc((data as DemandRow[]).map(rowToDemand))
 }
 
 export async function saveDemand(input: NewDemand): Promise<Demand> {

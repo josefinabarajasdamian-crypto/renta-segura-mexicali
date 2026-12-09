@@ -43,3 +43,20 @@ export function formatPublished(
   }
   return formatRelativeTime(iso, now)
 }
+
+/**
+ * Ordena de la publicación más reciente a la más antigua, usando la fecha
+ * original del anuncio (postedAt) con respaldo a la de creación. Orden estable:
+ * a igualdad, la más recientemente guardada primero. No modifica el arreglo
+ * recibido.
+ */
+export function sortByPublicationDesc<T extends { postedAt?: string | null; createdAt: string }>(items: readonly T[]): T[] {
+  const time = (iso: string) => {
+    const t = new Date(iso).getTime()
+    return Number.isFinite(t) ? t : 0
+  }
+  return [...items].sort((a, b) => {
+    const diff = time(publicationDate(b)) - time(publicationDate(a))
+    return diff !== 0 ? diff : time(b.createdAt) - time(a.createdAt)
+  })
+}
