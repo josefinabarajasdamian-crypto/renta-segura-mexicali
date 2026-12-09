@@ -143,7 +143,21 @@ interface SyncStatus {
     geminiPerRun: number
     geminiPerMinute: number
   }
-  apifyCost: { pricePer1000: number; extracted30d: number; estimated30dUsd: number; projectedMonthlyUsdAt15min: number | null }
+  apifyCost: {
+    real: {
+      spent30dUsd: number
+      runs: number
+      avgPerRunUsd: number
+      basis: 'programadas' | 'todas'
+      monthlyUsdAt60min: number
+      monthlyUsdAt30min: number
+      monthlyUsdAt15min: number
+    } | null
+    pricePer1000: number
+    extracted30d: number
+    estimated30dUsd: number
+    projectedMonthlyUsdAt15min: number | null
+  }
   oldestPendingAt: string | null
   activeRecoveries: number
   runs: SyncRun[]
@@ -340,14 +354,28 @@ export function SyncMonitor() {
                   hint="Capacidad real medida en las últimas 24 h"
                 />
                 <Stat
-                  label="Apify 30 días (estimado)"
-                  value={`$${data.apifyCost.estimated30dUsd} USD`}
-                  hint={`${data.apifyCost.extracted30d} resultados × $${data.apifyCost.pricePer1000}/1000 (APIFY_PRICE_PER_1000_RESULTS). Estimación, no factura.`}
+                  label={data.apifyCost.real ? 'Apify 30 días (real)' : 'Apify 30 días (estimado)'}
+                  value={`$${data.apifyCost.real ? data.apifyCost.real.spent30dUsd : data.apifyCost.estimated30dUsd} USD`}
+                  hint={
+                    data.apifyCost.real
+                      ? `Uso facturable real de ${data.apifyCost.real.runs} corrida(s), según Apify.`
+                      : `Apify no respondió: ${data.apifyCost.extracted30d} resultados × $${data.apifyCost.pricePer1000}/1000. Solo cubre resultados, no cómputo: es un mínimo.`
+                  }
                 />
                 <Stat
                   label="Proyección cada 15 min"
-                  value={data.apifyCost.projectedMonthlyUsdAt15min != null ? `$${data.apifyCost.projectedMonthlyUsdAt15min}/mes` : '—'}
-                  hint="Promedio de resultados por corrida × 2,880 corridas/mes"
+                  value={
+                    data.apifyCost.real
+                      ? `$${data.apifyCost.real.monthlyUsdAt15min}/mes`
+                      : data.apifyCost.projectedMonthlyUsdAt15min != null
+                        ? `$${data.apifyCost.projectedMonthlyUsdAt15min}/mes`
+                        : '—'
+                  }
+                  hint={
+                    data.apifyCost.real
+                      ? `$${data.apifyCost.real.avgPerRunUsd}/corrida (${data.apifyCost.real.basis}) × 2,880 corridas/mes. Cada hora: $${data.apifyCost.real.monthlyUsdAt60min}/mes. Orientativo.`
+                      : 'Promedio de resultados por corrida × 2,880 corridas/mes (solo resultados, es un mínimo)'
+                  }
                 />
               </div>
 
