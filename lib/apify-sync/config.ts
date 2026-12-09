@@ -1,5 +1,5 @@
 // Configuración del motor desde variables de entorno (solo servidor).
-import { DEFAULT_RECOVERY_CONFIG, DEFAULT_SYNC_CONFIG, type SyncConfig } from './core'
+import { DEFAULT_RECOVERY_CONFIG, DEFAULT_SYNC_CONFIG, parseResultsLimitScope, type SyncConfig } from './core'
 
 function intEnv(name: string, fallback: number): number {
   const v = Number(process.env[name])
@@ -24,7 +24,9 @@ export function buildSyncConfig(expectedTaskId: string, processingDeadlineMs: nu
     ...DEFAULT_SYNC_CONFIG,
     expectedTaskId,
     processingDeadlineMs,
-    resultsLimitScope: process.env.APIFY_RESULTS_LIMIT_SCOPE === 'per_url' ? 'per_url' : 'total',
+    // Verificado con una corrida de prueba (2 grupos, resultsLimit 3 → 3 resultados por
+    // grupo, 6 en total): el actor aplica resultsLimit POR GRUPO. 'total' solo si se pide.
+    resultsLimitScope: parseResultsLimitScope(process.env.APIFY_RESULTS_LIMIT_SCOPE),
     backlogAlertThreshold: intEnv('APIFY_BACKLOG_ALERT', DEFAULT_SYNC_CONFIG.backlogAlertThreshold),
     oldestPendingAlertMinutes: intEnv('APIFY_OLDEST_PENDING_ALERT_MIN', DEFAULT_SYNC_CONFIG.oldestPendingAlertMinutes),
     recovery: {

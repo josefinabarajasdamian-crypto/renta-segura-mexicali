@@ -14,6 +14,7 @@ import {
   drainQueue,
   extractFacebookPostId,
   parseNewerThan,
+  parseResultsLimitScope,
   runIncrementalSync,
   toIngestRow,
   type ApifyRunInfo,
@@ -784,8 +785,8 @@ test('RS002-1. ventana: parseo de onlyPostsNewerThan relativo, absoluto y descon
   assert.equal(parseNewerThan('ayer', start), undefined)
 })
 
-test('RS002-2. resultsLimit alcanzado: no avanza el checkpoint y se marca recuperación', async () => {
-  const { store, apify, sync } = setup()
+test('RS002-2. resultsLimit alcanzado (alcance "total", opcional): no avanza el checkpoint y se marca recuperación', async () => {
+  const { store, apify, sync } = setup({ resultsLimitScope: 'total' })
   apify.addRun('r0', [post('100')], { startedAt: iso(20 * MIN) })
   await sync('r0')
   const before = store.checkpoints.get('g:rentasmxl')?.covered_until
@@ -1029,4 +1030,13 @@ test('RS002-17. alerta por antigüedad del pendiente más antiguo', async () => 
   store.byFbId('099')!.next_attempt_at = Date.now() + 60 * MIN // en espera de reintento
   const res = await sync('r1')
   assert.ok(res.alerts.some((a) => a.includes('pendiente más antiguo')))
+})
+
+test('RS005. El actor aplica resultsLimit POR GRUPO (verificado): ese es el valor por defecto', () => {
+  assert.equal(DEFAULT_SYNC_CONFIG.resultsLimitScope, 'per_url')
+  assert.equal(parseResultsLimitScope(undefined), 'per_url')
+  assert.equal(parseResultsLimitScope(''), 'per_url')
+  assert.equal(parseResultsLimitScope('per_url'), 'per_url')
+  assert.equal(parseResultsLimitScope('otra-cosa'), 'per_url')
+  assert.equal(parseResultsLimitScope('total'), 'total')
 })
