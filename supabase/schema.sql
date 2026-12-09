@@ -52,6 +52,9 @@ alter table public.properties alter column price drop not null;
 alter table public.properties add column if not exists source_url text;
 alter table public.properties add column if not exists posted_at timestamptz;
 alter table public.properties add column if not exists source_group text;
+-- Última renovación: una propiedad se oculta del directorio a los 30 días de su publicación
+-- (o de su última renovación); renovarla la vuelve a mostrar sin tocar la fecha original.
+alter table public.properties add column if not exists renewed_at timestamptz;
 
 update public.properties
 set images = array[image]

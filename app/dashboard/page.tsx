@@ -22,6 +22,7 @@ import {
   useDemands,
   usePendingReview,
   updatePropertyStatus,
+  renewProperty,
   deleteProperty,
   type Property,
   type PropertyStatus,
@@ -84,6 +85,15 @@ export default function DashboardPage() {
       toast.show(`Estatus actualizado a "${status}"`)
     } catch (err) {
       toast.show(err instanceof Error ? err.message : 'No se pudo actualizar el estatus')
+    }
+  }
+
+  async function handleRenew(id: string) {
+    try {
+      await renewProperty(id)
+      toast.show('Propiedad renovada: vuelve a mostrarse 30 días en el directorio')
+    } catch (err) {
+      toast.show(err instanceof Error ? err.message : 'No se pudo renovar la propiedad')
     }
   }
 
@@ -330,6 +340,7 @@ export default function DashboardPage() {
                       onStatusChange={handleStatusChange}
                       onDelete={handleDelete}
                       onCopyLink={handleCopyLink}
+                      onRenew={handleRenew}
                     />
                   ))}
                 </div>

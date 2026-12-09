@@ -25,6 +25,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Toast, useToast } from '@/components/ui/toast'
 import { SyncMonitor } from '@/components/dashboard/sync-monitor'
+import { HiddenProperties } from '@/components/dashboard/hidden-properties'
 import {
   usePendingReview,
   useImportBatches,
@@ -675,6 +676,7 @@ export default function RevisionPage() {
             )}
           </div>
         )}
+        <HiddenProperties onNotify={toast.show} />
       </main>
 
       <Toast message={toast.message} />
