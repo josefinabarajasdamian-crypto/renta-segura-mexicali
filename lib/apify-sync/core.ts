@@ -267,7 +267,7 @@ export const DEFAULT_SYNC_CONFIG: Omit<SyncConfig, 'processingDeadlineMs' | 'exp
   // Conservador: la documentación pública del actor no aclara si el límite
   // es por grupo o total. Con 'total', una corrida que llega al tope marca
   // todos sus grupos como incompletos.
-  resultsLimitScope: 'total',
+  resultsLimitScope: 'per_url',
   recovery: DEFAULT_RECOVERY_CONFIG,
   backlogAlertThreshold: 100,
   oldestPendingAlertMinutes: 120,
@@ -373,6 +373,11 @@ export function computeContentHash(post: ScrapedPost): string {
   return sha256(
     JSON.stringify([normalizeText(post.text), normalizeText(post.title), normalizeText(post.price), photoKey]),
   )
+}
+
+/** Alcance de resultsLimit. El actor lo aplica POR GRUPO (verificado con una corrida de prueba); 'total' solo si se pide. */
+export function parseResultsLimitScope(value: string | undefined | null): 'per_url' | 'total' {
+  return value === 'total' ? 'total' : 'per_url'
 }
 
 export function groupKeyFromUrl(url: string | undefined | null): string | null {
