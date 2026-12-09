@@ -1,10 +1,11 @@
 'use client'
 
 import { useState } from 'react'
-import { Link2, Pencil, Receipt, Check, ChevronDown, Trash2, Loader2 } from 'lucide-react'
+import { Link2, Pencil, Receipt, Check, ChevronDown, Trash2, Loader2, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import type { Property, PropertyStatus } from '@/lib/store'
+import { PUBLIC_LISTING_DAYS, daysLeft, hiddenReason } from '@/lib/listing-expiry'
 
 const statusStyles: Record<PropertyStatus, string> = {
   Disponible: 'bg-accent/15 text-accent',
@@ -19,16 +20,32 @@ export function PropertyManageRow({
   onStatusChange,
   onDelete,
   onCopyLink,
+  onRenew,
 }: {
   property: Property
   onStatusChange: (id: string, status: PropertyStatus) => Promise<void>
   onDelete: (id: string) => Promise<void>
   onCopyLink: (property: Property) => void
+  onRenew: (id: string) => Promise<void>
 }) {
   const [open, setOpen] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [updatingStatus, setUpdatingStatus] = useState(false)
+  const [renewing, setRenewing] = useState(false)
+
+  const reason = hiddenReason(property)
+  const left = daysLeft(property)
+  const expiresSoon = !reason && Number.isFinite(left) && left <= 7
+
+  async function renew() {
+    setRenewing(true)
+    try {
+      await onRenew(property.id)
+    } finally {
+      setRenewing(false)
+    }
+  }
 
   function copyLink() {
     const url = `${window.location.origin}/propiedad/${property.id}`
@@ -79,6 +96,15 @@ export function PropertyManageRow({
             'Precio a consultar'
           )}
         </p>
+        {(reason || expiresSoon) && (
+          <p className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+            {reason === 'rentada'
+              ? 'Rentada: oculta del directorio'
+              : reason === 'vencida'
+                ? `Vencida: oculta del directorio (pasaron ${PUBLIC_LISTING_DAYS} días)`
+                : `Vence en ${Math.max(1, Math.ceil(left))} día(s) y dejará de mostrarse`}
+          </p>
+        )}
       </div>
 
       <div className="relative">
@@ -144,6 +170,12 @@ export function PropertyManageRow({
         </div>
       ) : (
         <div className="flex flex-wrap gap-2 sm:justify-end">
+          {(reason === 'vencida' || expiresSoon) && (
+            <Button size="sm" className="gap-1.5" onClick={renew} disabled={renewing}>
+              {renewing ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
+              Renovar
+            </Button>
+          )}
           <Button variant="outline" size="sm" className="gap-1.5" onClick={copyLink}>
             <Link2 className="size-3.5" />
             Copiar Enlace

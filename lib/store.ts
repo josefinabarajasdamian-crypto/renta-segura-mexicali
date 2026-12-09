@@ -2,6 +2,7 @@
 
 import { sortByPublicationDesc } from './dates'
 import { ensureUpdated } from './approval'
+import { hiddenReason, isPubliclyVisible, type HiddenReason } from './listing-expiry'
 import { useEffect, useState } from 'react'
 import { supabase, isSupabaseConfigured } from '@/lib/supabase'
 
@@ -36,6 +37,7 @@ export interface Property {
   postedAt?: string
   sourceGroup?: string
   importBatchId?: string
+  renewedAt?: string
 }
 
 export interface Demand {
@@ -92,6 +94,7 @@ interface PropertyRow {
   posted_at: string | null
   source_group: string | null
   import_batch_id: string | null
+  renewed_at?: string | null
 }
 
 interface DemandRow {
@@ -142,6 +145,7 @@ function rowToProperty(row: PropertyRow): Property {
     postedAt: row.posted_at ?? undefined,
     sourceGroup: row.source_group ?? undefined,
     importBatchId: row.import_batch_id ?? undefined,
+    renewedAt: row.renewed_at ?? undefined,
   }
 }
 
@@ -213,7 +217,43 @@ export async function getProperties(): Promise<Property[]> {
     .eq('needs_review', false)
     .order('created_at', { ascending: false })
   if (error) throw error
-  return sortByPublicationDesc((data as PropertyRow[]).map(rowToProperty))
+  // Directorio público: solo lo vigente (no rentado y con menos de 30 días).
+  return sortByPublicationDesc((data as PropertyRow[]).map(rowToProperty)).filter((p) => isPubliclyVisible(p))
+}
+
+export interface HiddenProperty extends Property {
+  hiddenReason: HiddenReason
+}
+
+// Propiedades aprobadas que NO se muestran en el directorio (rentadas o vencidas),
+// para que el operador las reactive. No se borran.
+export async function getHiddenProperties(): Promise<HiddenProperty[]> {
+  const client = requireClient()
+  const { data, error } = await client
+    .from('properties')
+    .select('*')
+    .eq('needs_review', false)
+    .order('created_at', { ascending: false })
+  if (error) throw error
+  const hidden: HiddenProperty[] = []
+  for (const p of sortByPublicationDesc((data as PropertyRow[]).map(rowToProperty))) {
+    const reason = hiddenReason(p)
+    if (reason) hidden.push({ ...p, hiddenReason: reason })
+  }
+  return hidden
+}
+
+// Renovar vuelve a mostrar la propiedad 30 días más (sin tocar la fecha original de
+// Facebook). Con reactivate también la deja como "Disponible" (útil si estaba "Rentado").
+export async function renewProperty(id: string, opts: { reactivate?: boolean } = {}): Promise<void> {
+  const client = requireClient()
+  const { data, error } = await client
+    .from('properties')
+    .update({ renewed_at: new Date().toISOString(), ...(opts.reactivate ? { status: 'Disponible' } : {}) })
+    .eq('id', id)
+    .select('id')
+  if (error) throw error
+  ensureUpdated(data, 'la propiedad')
 }
 
 export async function getPropertiesByOwner(userId: string): Promise<Property[]> {
@@ -599,6 +639,50 @@ export function usePendingReview() {
   }, [])
 
   return { properties, demands, loading, error }
+}
+
+export function useHiddenProperties() {
+  const [properties, setProperties] = useState<HiddenProperty[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<Error | null>(null)
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setError(new SupabaseNotConfiguredError())
+      setLoading(false)
+      return
+    }
+
+    let active = true
+
+    async function load() {
+      try {
+        const data = await getHiddenProperties()
+        if (active) {
+          setProperties(data)
+          setError(null)
+        }
+      } catch (err) {
+        if (active) setError(err as Error)
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+
+    load()
+
+    const channel = supabase
+      .channel('hidden-properties-changes')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, load)
+      .subscribe()
+
+    return () => {
+      active = false
+      supabase?.removeChannel(channel)
+    }
+  }, [])
+
+  return { properties, loading, error }
 }
 
 // Puntos de referencia ("cerca del Hospital General", "por Plaza

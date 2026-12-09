@@ -26,6 +26,7 @@ import { getPropertyById, type Property } from '@/lib/store'
 import { SupabaseNotConfiguredError } from '@/lib/store'
 import { usePublicProfile } from '@/lib/auth'
 import { formatPublished } from '@/lib/dates'
+import { hiddenReason } from '@/lib/listing-expiry'
 
 const ownerRoleLabels: Record<string, string> = {
   propietario: 'Propietario',
@@ -149,6 +150,13 @@ export default function PropertyDetailPage() {
           </h1>
           <p className="text-sm text-muted-foreground">{p.location}</p>
           <p className="text-xs text-muted-foreground">Publicado: {formatPublished(p)}</p>
+          {hiddenReason(p) && (
+            <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300">
+              {hiddenReason(p) === 'rentada'
+                ? 'Esta propiedad ya fue rentada.'
+                : 'Este anuncio tiene más de 30 días y puede que ya no esté disponible. Confirma con el dueño antes de contactar.'}
+            </p>
+          )}
         </div>
 
         {/* Gallery */}
