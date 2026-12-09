@@ -5,6 +5,7 @@ import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { resolveApifyTaskId } from '@/lib/apify-sync/adapters'
 import { classifyPostgrestError, SYNC_MIGRATION } from '@/lib/apify-sync/schema-check'
+import { summarizeApifyUsage, type ApifyRunUsage } from '@/lib/apify-sync/cost'
 
 // Supervisión de la extracción incremental (solo operador). Nunca devuelve
 // fb_scraped_posts.raw (datos personales): solo conteos y metadatos.
@@ -63,6 +64,33 @@ async function nextScheduledRun(): Promise<{ nextRunAt: string | null; enabled: 
   }
 }
 
+// Uso facturable real de las corridas de la Task (usageTotalUsd). Si Apify no
+// responde, se devuelve null y el panel cae a la estimación por resultados.
+async function fetchApifyUsage(): Promise<ApifyRunUsage[] | null> {
+  const token = process.env.APIFY_TOKEN
+  const taskIdOrName = process.env.APIFY_TASK_ID
+  if (!token || !taskIdOrName) return null
+  try {
+    const taskId = await resolveApifyTaskId(token, taskIdOrName)
+    const res = await fetch(`https://api.apify.com/v2/actor-tasks/${taskId}/runs?limit=1000&desc=true`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
+      cache: 'no-store',
+    })
+    if (!res.ok) return null
+    const items = ((await res.json())?.data?.items ?? []) as Array<{
+      startedAt?: string
+      usageTotalUsd?: number | null
+      meta?: { origin?: string | null }
+    }>
+    return items
+      .filter((r): r is typeof r & { startedAt: string } => typeof r.startedAt === 'string')
+      .map((r) => ({ startedAt: r.startedAt, usageTotalUsd: r.usageTotalUsd, origin: r.meta?.origin ?? null }))
+  } catch {
+    return null
+  }
+}
+
 export async function GET() {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
@@ -87,7 +115,7 @@ export async function GET() {
 
   const admin = supabaseAdmin
   const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
-  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, schedule, ...queueCounts] = await Promise.all([
+  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, schedule, apifyUsageRuns, ...queueCounts] = await Promise.all([
     admin
       .from('apify_sync_runs')
       .select(
@@ -122,6 +150,7 @@ export async function GET() {
       .is('completed_at', null)
       .limit(0),
     nextScheduledRun(),
+    fetchApifyUsage(),
     ...QUEUE_STATUSES.map((status) =>
       admin.from('fb_scraped_posts').select('id', { count: 'exact' }).eq('status', status).limit(0),
     ),
@@ -202,6 +231,9 @@ export async function GET() {
       geminiPerMinute: processingSec > 0 ? +((geminiReq24 / processingSec) * 60).toFixed(1) : 0,
     },
     apifyCost: {
+      // Costo REAL (uso facturable de Apify) cuando está disponible; null si Apify no respondió.
+      real: apifyUsageRuns ? summarizeApifyUsage(apifyUsageRuns) : null,
+      // Estimación anterior por tarifa por resultado: solo como respaldo.
       pricePer1000,
       extracted30d,
       estimated30dUsd: +((extracted30d / 1000) * pricePer1000).toFixed(2),
