@@ -7,6 +7,7 @@ import { supabase } from '@/lib/supabase'
 import { ApiError, apiFetchJson, describeFailure } from '@/lib/client-fetch'
 import type { SchemaReport } from '@/lib/apify-sync/schema-check'
 import { cn } from '@/lib/utils'
+import { gapWarningMs, isGapGroup } from '@/lib/sync-gap'
 
 interface DiagLine {
   label: string
@@ -180,10 +181,6 @@ function Stat({ label, value, hint, alert }: { label: string; value: string | nu
   )
 }
 
-// Con corridas cada 15 min, más de 45 min sin éxito es señal de problema
-// (el hueco en sí lo detecta el checkpoint efectivo: needs_recovery).
-const GAP_WARNING_MS = 45 * 60 * 1000
-
 const STATUS_STYLE: Record<SyncRun['status'], string> = {
   succeeded: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
   partial: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
@@ -231,9 +228,8 @@ export function SyncMonitor() {
   }, [open, data, load])
 
   const now = Date.now()
-  const gapGroups = (data?.checkpoints ?? []).filter(
-    (c) => c.needs_recovery || !c.last_success_at || now - new Date(c.last_success_at).getTime() > GAP_WARNING_MS,
-  )
+  const gapThreshold = gapWarningMs(data?.runs ?? [])
+  const gapGroups = (data?.checkpoints ?? []).filter((c) => isGapGroup(c, gapThreshold, now))
   const hasAlert = data ? data.health === 'atencion' || data.health === 'critico' : false
 
   return (
