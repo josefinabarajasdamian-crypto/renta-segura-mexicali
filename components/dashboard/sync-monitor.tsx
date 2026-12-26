@@ -8,6 +8,7 @@ import { ApiError, apiFetchJson, describeFailure } from '@/lib/client-fetch'
 import type { SchemaReport } from '@/lib/apify-sync/schema-check'
 import { cn } from '@/lib/utils'
 import { gapWarningMs, isGapGroup } from '@/lib/sync-gap'
+import { ExtractionControls, type ExtractionControlState } from '@/components/dashboard/extraction-controls'
 
 interface DiagLine {
   label: string
@@ -131,7 +132,8 @@ interface SyncStatus {
   healthReasons: string[]
   lastSuccessAt: string | null
   lastFailureAt: string | null
-  schedule: { nextRunAt: string | null; enabled: boolean } | null
+  schedule: ExtractionControlState['schedule']
+  control: ExtractionControlState['control']
   last24h: {
     runs: number
     extracted: number
@@ -242,7 +244,7 @@ export function SyncMonitor() {
   }, [open, data, load])
 
   const now = Date.now()
-  const gapThreshold = gapWarningMs(data?.runs ?? [])
+  const gapThreshold = gapWarningMs(data?.runs ?? [], data?.schedule?.enabled ? data.schedule.intervalMinutes : null)
   const gapGroups = (data?.checkpoints ?? []).filter((c) => isGapGroup(c, gapThreshold, now))
   const hasAlert = data ? data.health === 'atencion' || data.health === 'critico' : false
 
@@ -322,6 +324,13 @@ export function SyncMonitor() {
                   </span>
                 ))}
               </div>
+
+              <ExtractionControls
+                schedule={data.schedule}
+                control={data.control}
+                avgPerRunUsd={data.apifyCost.real?.avgPerRunUsd ?? null}
+                onChanged={load}
+              />
 
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat label="Última exitosa" value={formatDate(data.lastSuccessAt)} />

@@ -12,6 +12,7 @@ import {
   resolveApifyTaskId,
 } from '@/lib/apify-sync/adapters'
 import { buildSyncConfig } from '@/lib/apify-sync/config'
+import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
 
 // Procesa la cola de publicaciones ya extraídas (fb_scraped_posts) que
 // siguen pendientes: no vuelve a raspar Facebook (no gasta resultados de
@@ -64,13 +65,13 @@ export async function POST() {
   }
 
   try {
-    // Con APIFY_TOKEN/APIFY_TASK_ID también recupera corridas interrumpidas
-    // (re-lee su dataset, sin lanzar extracciones nuevas). Sin ellos, solo
+    // Con el perfil de Apify listo también recupera corridas interrumpidas
+    // (re-lee su dataset, sin lanzar extracciones nuevas). Sin él, solo
     // clasifica la cola.
-    const apifyToken = process.env.APIFY_TOKEN ?? ''
+    const { token: apifyToken, taskId: configuredTask } = resolveApifyProfile()
     const taskId =
-      apifyToken && process.env.APIFY_TASK_ID
-        ? await resolveApifyTaskId(apifyToken, process.env.APIFY_TASK_ID).catch(() => '')
+      apifyToken && configuredTask
+        ? await resolveApifyTaskId(apifyToken, configuredTask).catch(() => '')
         : ''
     const stats = await drainQueue(
       {

@@ -23,8 +23,17 @@ function median(values: number[]): number {
  * Umbral = 1.5 × el intervalo habitual entre corridas programadas + 10 min,
  * entre 45 min y 6 h. Cada hora → 100 min; cada 15 min → 45 min. Sin
  * suficientes corridas programadas, 45 min.
+ *
+ * Si se conoce el intervalo configurado en el Schedule se usa ese, sin el
+ * tope de 6 h: con una corrida cada 8 h el tope daba falsas alarmas.
  */
-export function gapWarningMs(runs: ReadonlyArray<{ run_kind: string; started_at: string }>): number {
+export function gapWarningMs(
+  runs: ReadonlyArray<{ run_kind: string; started_at: string }>,
+  intervalMinutes?: number | null,
+): number {
+  if (intervalMinutes && intervalMinutes > 0) {
+    return Math.max(DEFAULT_GAP_WARNING_MS, FACTOR * intervalMinutes * MIN + MARGIN_MS)
+  }
   const starts = runs
     .filter((r) => r.run_kind === 'scheduled')
     .map((r) => new Date(r.started_at).getTime())

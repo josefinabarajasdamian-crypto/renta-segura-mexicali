@@ -1,5 +1,7 @@
 # Perfiles de extracción (preparados, NO activados)
 
+> **Actualización:** el perfil A (cada 60 minutos) llegó a activarse; el estado real del Schedule se ve en el panel. Para la pausa, la frecuencia y el tope de consumo, ver `cuentas-y-consumo-apify.md`.
+
 Nada de esto está activo: el Schedule de Apify y la recuperación automática siguen apagados. Este documento solo fija los valores acordados para aplicarlos cuando el propietario lo autorice.
 
 ## Dónde se configura cada cosa

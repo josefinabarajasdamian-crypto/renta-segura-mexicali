@@ -6,6 +6,9 @@ import { supabaseAdmin } from '@/lib/supabase-admin'
 import { resolveApifyTaskId } from '@/lib/apify-sync/adapters'
 import { classifyPostgrestError, SYNC_MIGRATION } from '@/lib/apify-sync/schema-check'
 import { summarizeApifyUsage, type ApifyRunUsage } from '@/lib/apify-sync/cost'
+import { createApifyControl, evaluateBudget, intervalMinutesFromCron, launchBlockReason } from '@/lib/apify-sync/control'
+import { resolveApifyProfile, type ApifyProfile } from '@/lib/apify-sync/profiles'
+import { gapWarningMs } from '@/lib/sync-gap'
 
 // Supervisión de la extracción incremental (solo operador). Nunca devuelve
 // fb_scraped_posts.raw (datos personales): solo conteos y metadatos.
@@ -34,42 +37,39 @@ interface RunRow {
   alerts: string[]
 }
 
-// Próxima ejecución del Schedule de Apify que corre nuestra Task (si existe).
-async function nextScheduledRun(): Promise<{ nextRunAt: string | null; enabled: boolean } | null> {
-  const token = process.env.APIFY_TOKEN
-  const taskIdOrName = process.env.APIFY_TASK_ID
-  if (!token || !taskIdOrName) return null
+// Schedule(s) de la Task y consumo del ciclo. Cada parte falla por separado:
+// null = Apify no respondió.
+async function readApifyControl(profile: ApifyProfile) {
+  if (!profile.ready) return { schedule: null, budget: evaluateBudget(process.env, null) }
   try {
-    const taskId = await resolveApifyTaskId(token, taskIdOrName)
-    const headers = { Authorization: `Bearer ${token}` }
-    const signal = AbortSignal.timeout(5_000)
-    const list = await fetch('https://api.apify.com/v2/schedules?limit=50', { headers, signal, cache: 'no-store' })
-    if (!list.ok) return null
-    const items = ((await list.json())?.data?.items ?? []) as Array<{ id: string }>
-    for (const item of items.slice(0, 10)) {
-      const res = await fetch(`https://api.apify.com/v2/schedules/${item.id}`, { headers, signal, cache: 'no-store' })
-      if (!res.ok) continue
-      const s = (await res.json())?.data as {
-        isEnabled?: boolean
-        nextRunAt?: string
-        actions?: Array<{ type?: string; actorTaskId?: string }>
-      }
-      if (s?.actions?.some((a) => a.actorTaskId === taskId)) {
-        return { nextRunAt: s.isEnabled ? (s.nextRunAt ?? null) : null, enabled: Boolean(s.isEnabled) }
-      }
+    const taskId = await resolveApifyTaskId(profile.token, profile.taskId)
+    const control = createApifyControl(profile.token, taskId, { timeoutMs: 8_000 })
+    const [schedules, usage] = await Promise.all([
+      control.listTaskSchedules().catch(() => null),
+      control.monthlyUsage().catch(() => null),
+    ])
+    const active = schedules?.filter((s) => s.enabled) ?? []
+    const shown = active[0] ?? schedules?.[0] ?? null
+    return {
+      schedule: schedules && {
+        enabled: active.length > 0,
+        nextRunAt: active.map((s) => s.nextRunAt).filter((d): d is string => Boolean(d)).sort()[0] ?? null,
+        count: schedules.length,
+        cron: shown?.cron ?? null,
+        intervalMinutes: active.length > 1 ? null : intervalMinutesFromCron(shown?.cron),
+      },
+      budget: evaluateBudget(process.env, usage),
     }
-    return { nextRunAt: null, enabled: false }
   } catch {
-    return null
+    return { schedule: null, budget: evaluateBudget(process.env, null) }
   }
 }
 
 // Uso facturable real de las corridas de la Task (usageTotalUsd). Si Apify no
 // responde, se devuelve null y el panel cae a la estimación por resultados.
-async function fetchApifyUsage(): Promise<ApifyRunUsage[] | null> {
-  const token = process.env.APIFY_TOKEN
-  const taskIdOrName = process.env.APIFY_TASK_ID
-  if (!token || !taskIdOrName) return null
+async function fetchApifyUsage(profile: ApifyProfile): Promise<ApifyRunUsage[] | null> {
+  if (!profile.ready) return null
+  const { token, taskId: taskIdOrName } = profile
   try {
     const taskId = await resolveApifyTaskId(token, taskIdOrName)
     const res = await fetch(`https://api.apify.com/v2/actor-tasks/${taskId}/runs?limit=1000&desc=true`, {
@@ -114,8 +114,9 @@ export async function GET() {
   if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
 
   const admin = supabaseAdmin
+  const profile = resolveApifyProfile()
   const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
-  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, schedule, apifyUsageRuns, ...queueCounts] = await Promise.all([
+  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule, budget }, apifyUsageRuns, ...queueCounts] = await Promise.all([
     admin
       .from('apify_sync_runs')
       .select(
@@ -149,8 +150,8 @@ export async function GET() {
       .in('status', ['launching', 'linked'])
       .is('completed_at', null)
       .limit(0),
-    nextScheduledRun(),
-    fetchApifyUsage(),
+    readApifyControl(profile),
+    fetchApifyUsage(profile),
     ...QUEUE_STATUSES.map((status) =>
       admin.from('fb_scraped_posts').select('id', { count: 'exact' }).eq('status', status).limit(0),
     ),
@@ -203,7 +204,9 @@ export async function GET() {
   }
   if (recent.length > 0) {
     const lastSuccessAge = lastSuccess ? Date.now() - Date.parse(lastSuccess.started_at) : Infinity
-    if (schedule?.enabled && lastSuccessAge > 2 * 3_600_000) escalate('critico', 'Más de 2 h sin una extracción exitosa con el Schedule activo')
+    // Al menos 2 h, o más si el Schedule corre con menos frecuencia.
+    const staleMs = Math.max(2 * 3_600_000, gapWarningMs(recent, schedule?.intervalMinutes))
+    if (schedule?.enabled && lastSuccessAge > staleMs) escalate('critico', `Más de ${Math.round(staleMs / 3_600_000)} h sin una extracción exitosa con el Schedule activo`)
     if (recent.slice(0, 3).length === 3 && recent.slice(0, 3).every((r) => r.status === 'failed')) escalate('critico', 'Últimas 3 corridas fallidas')
     if (cps.some((c) => c.recovery_blocked)) escalate('critico', 'Grupos bloqueados para recuperación automática')
     if (cps.some((c) => c.needs_recovery)) escalate('atencion', 'Grupos con hueco pendiente de recuperar')
@@ -213,12 +216,25 @@ export async function GET() {
     if (oldestPendingAt && Date.now() - Date.parse(oldestPendingAt) > 2 * 3_600_000) escalate('atencion', 'Pendientes con más de 2 h')
   }
 
+  if (!profile.ready) escalate('critico', `Configuración de Apify no lista: ${profile.problems.join(', ')}`)
+  if (budget.status === 'excedido') escalate('critico', 'Tope mensual de Apify alcanzado')
+  if (budget.status === 'cerca') escalate('atencion', 'Consumo de Apify por encima del 80% del tope')
+  if (budget.status === 'invalido') escalate('atencion', 'APIFY_MONTHLY_BUDGET_USD no es válido')
+  if (schedule && schedule.count > 1) escalate('atencion', `Hay ${schedule.count} Schedules para la misma Task`)
+
   return NextResponse.json({
     health,
     healthReasons: reasons,
     lastSuccessAt: lastSuccess?.started_at ?? null,
     lastFailureAt: lastFailure?.started_at ?? null,
     schedule, // null = no se pudo consultar Apify
+    control: {
+      profile: profile.id,
+      profileReady: profile.ready,
+      budget,
+      launchBlocked: launchBlockReason(process.env, budget),
+      writable: profile.ready && process.env.VERCEL_ENV !== 'preview',
+    },
     last24h: {
       runs: last24.length,
       extracted: sum(last24, 'posts_extracted'),
