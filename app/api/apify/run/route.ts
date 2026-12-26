@@ -3,6 +3,8 @@ import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin } from '@/lib/supabase-admin'
+import { checkBudget, createApifyControl, launchBlockReason } from '@/lib/apify-sync/control'
+import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
@@ -45,17 +47,18 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
   }
 
-  const apifyToken = process.env.APIFY_TOKEN
-  const taskId = process.env.APIFY_TASK_ID
-  if (!apifyToken || !taskId) {
+  const profile = resolveApifyProfile()
+  if (!profile.ready) {
     return NextResponse.json(
-      {
-        error:
-          'Falta configurar APIFY_TOKEN y/o APIFY_TASK_ID en las variables de entorno de Vercel.',
-      },
+      { error: `Falta configurar en las variables de entorno de Vercel: ${profile.problems.join(', ')}.` },
       { status: 500 },
     )
   }
+  const { token: apifyToken, taskId } = profile
+
+  // Freno de gasto: pausa de lanzamientos y tope mensual (si está definido).
+  const blocked = launchBlockReason(process.env, await checkBudget(process.env, createApifyControl(apifyToken, taskId)))
+  if (blocked) return NextResponse.json({ error: blocked, code: 'launch_blocked' }, { status: 409 })
 
   let body: { from?: string; to?: string } = {}
   try {

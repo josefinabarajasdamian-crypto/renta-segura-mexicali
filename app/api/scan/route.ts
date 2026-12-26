@@ -6,6 +6,10 @@ export const runtime = 'edge'
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
 
+// Menor que el límite de respuesta inicial de Edge (25 s): si Gemini se cuelga,
+// el usuario recibe un error claro y no un corte de la plataforma.
+const GEMINI_TIMEOUT_MS = 20_000
+
 const EXTRACTION_PROMPT = `Analiza esta captura de pantalla de un grupo de Facebook de renta de inmuebles en Mexicali, Baja California.
 Extrae la información y responde ÚNICAMENTE con un objeto JSON estricto (sin markdown, sin texto extra) con esta estructura exacta:
 {
@@ -99,10 +103,12 @@ export async function POST(req: Request) {
 
   try {
     const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // La clave va en cabecera: en la URL puede acabar en registros.
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
         body: JSON.stringify({
           contents: [
             {
@@ -124,10 +130,12 @@ export async function POST(req: Request) {
     const data: GeminiResponse = await response.json()
 
     if (!response.ok) {
-      return NextResponse.json(
-        { error: data.error?.message || 'La API de Gemini rechazó la solicitud' },
-        { status: response.status },
-      )
+      console.error('Gemini rechazó la imagen:', response.status, data.error?.message)
+      // Un 401/403 de Gemini es un fallo de configuración nuestro, no de la
+      // sesión del usuario: no se reenvía tal cual.
+      return response.status === 429
+        ? NextResponse.json({ error: 'Se alcanzó el límite de análisis. Intenta de nuevo en un minuto.' }, { status: 429 })
+        : NextResponse.json({ error: 'El servicio de análisis rechazó la imagen. Intenta con otra.' }, { status: 502 })
     }
 
     const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text
@@ -142,6 +150,9 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ success: true, data: extractedData })
   } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      return NextResponse.json({ error: 'El análisis tardó demasiado. Intenta de nuevo.' }, { status: 504 })
+    }
     console.error('Error al procesar la imagen con Gemini:', error)
     return NextResponse.json(
       { error: 'No se pudo analizar la imagen. Intenta de nuevo en unos segundos.' },

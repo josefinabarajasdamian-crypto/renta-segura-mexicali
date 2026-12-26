@@ -3,6 +3,7 @@ import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { isAdminEmail } from '@/lib/admin'
 import { supabaseAdmin } from '@/lib/supabase-admin'
+import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
 import { checkSyncSchema, type SchemaReport } from '@/lib/apify-sync/schema-check'
 
 // Diagnóstico de conectividad desde el SERVIDOR (solo operador). Junto con
@@ -42,6 +43,7 @@ export async function GET() {
   if (!user) return NextResponse.json({ error: 'Sesión expirada', code: 'no_session' }, { status: 401 })
   if (!isAdminEmail(user.email)) return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
 
+  const profile = resolveApifyProfile()
   const env = Object.fromEntries(
     [
       'NEXT_PUBLIC_SUPABASE_URL',
@@ -49,11 +51,10 @@ export async function GET() {
       'SUPABASE_SERVICE_ROLE_KEY',
       'NEXT_PUBLIC_ADMIN_EMAILS',
       'GEMINI_API_KEY',
-      'APIFY_TOKEN',
-      'APIFY_TASK_ID',
-      'APIFY_WEBHOOK_SECRET',
     ].map((k) => [k, Boolean(process.env[k])]),
   )
+  // Solo nombres de variables o motivos, nunca valores.
+  for (const problem of profile.problems) env[problem] = false
 
   // GET con limit(0), nunca HEAD: una petición HEAD a una tabla inexistente
   // devuelve 404 sin cuerpo y postgrest-js la trata como éxito (falso positivo).
@@ -74,9 +75,9 @@ export async function GET() {
       return { ms: Date.now() - t0, report }
     })(),
     timed(async () => {
-      if (!process.env.APIFY_TOKEN) throw new Error('APIFY_TOKEN ausente')
+      if (!profile.token) throw new Error(`Perfil de Apify no listo: ${profile.problems.join(', ')}`)
       const res = await fetch('https://api.apify.com/v2/users/me', {
-        headers: { Authorization: `Bearer ${process.env.APIFY_TOKEN}` },
+        headers: { Authorization: `Bearer ${profile.token}` },
         signal: AbortSignal.timeout(5_000),
         cache: 'no-store',
       })
@@ -96,6 +97,7 @@ export async function GET() {
     vercelEnv: process.env.VERCEL_ENV ?? null,
     region: process.env.VERCEL_REGION ?? null,
     supabaseHost: new URL(supabaseUrl).host,
+    apifyProfile: profile.id,
     env,
     checks: { supabaseRest, supabaseAdmin: supabaseAdminCheck, syncTables, apify },
     schema: schema.report,
