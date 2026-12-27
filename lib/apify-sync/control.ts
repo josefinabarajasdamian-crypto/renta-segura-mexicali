@@ -67,6 +67,47 @@ function relativeWindowMinutes(value: unknown): number | null {
   return Number(m[1]) * { minute: 1, hour: 60, day: 1440 }[m[2].toLowerCase() as 'minute' | 'hour' | 'day']
 }
 
+// ---- Volumen --------------------------------------------------------------
+
+/** Opciones del panel. El actor aplica resultsLimit POR GRUPO. */
+export const RESULTS_LIMITS = [3, 5, 9, 15, 20, 30, 50] as const
+const MAX_RESULTS_LIMIT = 100
+
+export function isResultsLimit(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_RESULTS_LIMIT
+}
+
+export interface TaskVolume {
+  /** null = la Task no define un máximo. */
+  resultsLimit: number | null
+  groups: number
+}
+
+/**
+ * Costo máximo de 30 días: Apify cobra por publicación, así que el tope es
+ * grupos × publicaciones por grupo × corridas. Lo normal es gastar menos.
+ */
+export function maxMonthlyCostUsd(volume: TaskVolume, intervalMinutes: number, usdPerPost: number): number | null {
+  if (volume.resultsLimit === null || volume.groups === 0 || intervalMinutes <= 0) return null
+  const runs = (30 * 1440) / intervalMinutes
+  return Math.round(volume.groups * volume.resultsLimit * runs * usdPerPost * 100) / 100
+}
+
+/** Costo real por publicación; null si no hay datos para calcularlo. */
+export function costPerPostUsd(
+  usage: ReadonlyArray<{ startedAt: string; usageTotalUsd?: number | null }>,
+  runs: ReadonlyArray<{ started_at: string; posts_extracted: number }>,
+): number | null {
+  const billed = usage.filter((u) => typeof u.usageTotalUsd === 'number' && Number.isFinite(Date.parse(u.startedAt)))
+  if (billed.length === 0) return null
+  // Apify solo conserva las corridas recientes: se comparan las publicaciones
+  // desde la más antigua que aún tiene costo.
+  const since = Math.min(...billed.map((u) => Date.parse(u.startedAt)))
+  const posts = runs.filter((r) => Date.parse(r.started_at) >= since).reduce((n, r) => n + r.posts_extracted, 0)
+  const usd = billed.reduce((n, u) => n + (u.usageTotalUsd as number), 0)
+  return posts > 0 && usd > 0 ? usd / posts : null
+}
+
 // ---- Presupuesto --------------------------------------------------------
 
 export interface MonthlyUsage {
@@ -126,6 +167,8 @@ export interface TaskSchedule {
   shared: boolean
   /** La acción trae su propia ventana y anula la de la Task. */
   overridesWindow: boolean
+  /** Igual, pero con el máximo de publicaciones. */
+  overridesLimit: boolean
 }
 
 export interface ApifyControl {
@@ -135,6 +178,8 @@ export interface ApifyControl {
     previous: { cron: string; window: string | null }
     current: { cron: string; window: string }
   }>
+  taskVolume(): Promise<TaskVolume>
+  setResultsLimit(limit: number): Promise<{ previous: number | null; current: number }>
   monthlyUsage(): Promise<MonthlyUsage>
 }
 
@@ -192,10 +237,22 @@ export function createApifyControl(
           nextRunAt: s.nextRunAt ?? null,
           shared: own.length !== (s.actions ?? []).length,
           overridesWindow: own.some((a) => (JSON.stringify(a.input ?? null) ?? '').includes('onlyPostsNewerThan')),
+          overridesLimit: own.some((a) => (JSON.stringify(a.input ?? null) ?? '').includes('resultsLimit')),
         })
       }
     }
     return found
+  }
+
+  const inputPath = `/actor-tasks/${encodeURIComponent(taskId)}/input`
+
+  async function taskVolume(): Promise<TaskVolume> {
+    const input = await call<{ resultsLimit?: unknown; startUrls?: unknown }>(inputPath)
+    const limit = Number(input.resultsLimit)
+    return {
+      resultsLimit: Number.isFinite(limit) && limit > 0 ? limit : null,
+      groups: Array.isArray(input.startUrls) ? input.startUrls.length : 0,
+    }
   }
 
   function refuseShared(schedules: TaskSchedule[]) {
@@ -241,7 +298,6 @@ export function createApifyControl(
         throw new ControlError('El Schedule define su propia ventana de extracción. Quítala en Apify para usar la de la Task.')
       }
 
-      const inputPath = `/actor-tasks/${encodeURIComponent(taskId)}/input`
       const input = await call<{ onlyPostsNewerThan?: unknown }>(inputPath)
       const previousWindow = typeof input.onlyPostsNewerThan === 'string' ? input.onlyPostsNewerThan : null
       const minute = Number(schedule.cron.match(/^(\d+) /)?.[1] ?? 0)
@@ -267,6 +323,18 @@ export function createApifyControl(
         )
       }
       return { previous: { cron: schedule.cron, window: previousWindow }, current: { cron, window } }
+    },
+
+    taskVolume,
+
+    async setResultsLimit(limit) {
+      const schedules = await listTaskSchedules()
+      if (schedules.some((s) => s.overridesLimit)) {
+        throw new ControlError('El Schedule define su propio máximo de publicaciones. Quítalo en Apify para usar el de la Task.')
+      }
+      const { resultsLimit: previous } = await taskVolume()
+      await call(inputPath, 'PUT', { resultsLimit: limit })
+      return { previous, current: limit }
     },
 
     async monthlyUsage() {

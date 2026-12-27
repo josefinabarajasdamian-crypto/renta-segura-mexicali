@@ -8,6 +8,7 @@ Con las variables nuevas vacías, el sistema se comporta como antes: cuenta prin
 |---|---|---|
 | Pausar o reactivar | Panel → Supervisión de extracciones | Cambia solo `isEnabled` del Schedule |
 | Frecuencia (1, 2, 4, 6, 8, 12 o 24 h) | Mismo panel | Cambia el cron y la ventana de la Task. No activa ni pausa |
+| Publicaciones por grupo en cada corrida | Mismo panel | Cambia `resultsLimit` de la Task |
 | Tope por ciclo de facturación | `APIFY_MONTHLY_BUDGET_USD` | Al llegar, la app no lanza corridas ni permite reactivar |
 | Corte automático | `APIFY_BUDGET_AUTOPAUSE=1` | Al llegar al tope, pausa el Schedule |
 | Frenar los lanzamientos de la app | `APIFY_LAUNCHES_DISABLED=1` | Sin corridas manuales ni de recuperación. **No** detiene el Schedule |
@@ -18,7 +19,8 @@ Con las variables nuevas vacías, el sistema se comporta como antes: cuenta prin
 - Con un tope definido, si Apify no informa el consumo, la app no lanza corridas.
 - "Procesar pendientes" sigue funcionando en todos los casos: no gasta crédito de Apify.
 - Las vistas previas no pueden modificar Apify, porque comparten la cuenta con producción.
-- Con más horas entre corridas, cada una trae más publicaciones. Si un grupo llega a `resultsLimit`, el panel lo avisa y hay que subir ese valor en la Task.
+- Con más horas entre corridas, cada una trae más publicaciones. Si un grupo llega al máximo, trae solo las más recientes y el panel avisa de un hueco. Con un máximo bajo para ahorrar, ese aviso es esperado.
+- Apify cobra por publicación (unos $0.007 en diciembre de 2026). El costo del panel es un máximo: grupos × publicaciones × corridas. Con 2 grupos, 9 publicaciones y una corrida al día son unos $3.80 al mes.
 
 ## Cuenta alterna
 

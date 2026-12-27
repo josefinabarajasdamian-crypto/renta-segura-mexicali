@@ -4,7 +4,14 @@ import { useState } from 'react'
 import { Loader2, Pause, Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ApiError, apiFetchJson } from '@/lib/client-fetch'
-import { INTERVAL_HOURS, isIntervalHours, type BudgetState } from '@/lib/apify-sync/control'
+import {
+  INTERVAL_HOURS,
+  isIntervalHours,
+  maxMonthlyCostUsd,
+  RESULTS_LIMITS,
+  type BudgetState,
+  type TaskVolume,
+} from '@/lib/apify-sync/control'
 
 export interface ExtractionControlState {
   schedule: {
@@ -18,6 +25,8 @@ export interface ExtractionControlState {
     profile: 'principal' | 'alterna' | null
     profileReady: boolean
     budget: BudgetState
+    volume: TaskVolume | null
+    usdPerPost: number
     launchBlocked: string | null
     writable: boolean
   }
@@ -33,13 +42,12 @@ function budgetText(b: BudgetState): string {
 export function ExtractionControls({
   schedule,
   control,
-  avgPerRunUsd,
   onChanged,
-}: ExtractionControlState & { avgPerRunUsd: number | null; onChanged: () => Promise<void> }) {
+}: ExtractionControlState & { onChanged: () => Promise<void> }) {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
 
-  async function send(body: { action: 'pause' | 'resume' | 'set_interval'; hours?: number }, question: string) {
+  async function send(body: { action: 'pause' | 'resume' | 'set_interval' | 'set_limit'; hours?: number; limit?: number }, question: string) {
     if (!window.confirm(question)) return
     setBusy(true)
     setNotice(null)
@@ -61,6 +69,13 @@ export function ExtractionControls({
   }
 
   const hours = schedule?.intervalMinutes ? schedule.intervalMinutes / 60 : null
+  const { volume, usdPerPost } = control
+  const cost = (limit: number | null, minutes: number | null) => {
+    const usd = volume && minutes ? maxMonthlyCostUsd({ ...volume, resultsLimit: limit }, minutes, usdPerPost) : null
+    return usd === null ? '' : ` (hasta $${usd.toFixed(2)}/mes)`
+  }
+  const limit = volume?.resultsLimit ?? null
+  const limits = [...new Set([...RESULTS_LIMITS, ...(limit === null ? [] : [limit])])].sort((a, b) => a - b)
   const disabled = busy || !control.writable || !schedule || schedule.count === 0
 
   return (
@@ -112,7 +127,32 @@ export function ExtractionControls({
             </option>
             {INTERVAL_HOURS.map((h) => (
               <option key={h} value={h}>
-                cada {h} h{avgPerRunUsd === null ? '' : ` (desde $${((avgPerRunUsd * 720) / h).toFixed(2)}/mes)`}
+                cada {h} h{cost(limit, h * 60)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5 text-muted-foreground">
+          Publicaciones por grupo
+          <select
+            className="rounded-lg border border-border bg-background px-2 py-1 text-foreground"
+            value={limit ?? ''}
+            disabled={busy || !control.writable || !volume}
+            onChange={(e) => {
+              const next = Number(e.target.value)
+              void send(
+                { action: 'set_limit', limit: next },
+                `¿Traer como máximo ${next} publicaciones por grupo en cada corrida? No activa ni pausa la extracción.`,
+              )
+            }}
+          >
+            <option value="" disabled>
+              {volume ? 'sin definir' : '—'}
+            </option>
+            {limits.map((n) => (
+              <option key={n} value={n}>
+                {n}
+                {cost(n, schedule?.intervalMinutes ?? null)}
               </option>
             ))}
           </select>

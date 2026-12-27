@@ -6,7 +6,7 @@ import { supabaseAdmin } from '@/lib/supabase-admin'
 import { resolveApifyTaskId } from '@/lib/apify-sync/adapters'
 import { classifyPostgrestError, SYNC_MIGRATION } from '@/lib/apify-sync/schema-check'
 import { summarizeApifyUsage, type ApifyRunUsage } from '@/lib/apify-sync/cost'
-import { createApifyControl, evaluateBudget, intervalMinutesFromCron, launchBlockReason } from '@/lib/apify-sync/control'
+import { costPerPostUsd, createApifyControl, evaluateBudget, intervalMinutesFromCron, launchBlockReason } from '@/lib/apify-sync/control'
 import { resolveApifyProfile, type ApifyProfile } from '@/lib/apify-sync/profiles'
 import { gapWarningMs } from '@/lib/sync-gap'
 
@@ -40,13 +40,14 @@ interface RunRow {
 // Schedule(s) de la Task y consumo del ciclo. Cada parte falla por separado:
 // null = Apify no respondió.
 async function readApifyControl(profile: ApifyProfile) {
-  if (!profile.ready) return { schedule: null, budget: evaluateBudget(process.env, null) }
+  if (!profile.ready) return { schedule: null, volume: null, budget: evaluateBudget(process.env, null) }
   try {
     const taskId = await resolveApifyTaskId(profile.token, profile.taskId)
     const control = createApifyControl(profile.token, taskId, { timeoutMs: 8_000 })
-    const [schedules, usage] = await Promise.all([
+    const [schedules, usage, volume] = await Promise.all([
       control.listTaskSchedules().catch(() => null),
       control.monthlyUsage().catch(() => null),
+      control.taskVolume().catch(() => null),
     ])
     const active = schedules?.filter((s) => s.enabled) ?? []
     const shown = active[0] ?? schedules?.[0] ?? null
@@ -58,10 +59,11 @@ async function readApifyControl(profile: ApifyProfile) {
         cron: shown?.cron ?? null,
         intervalMinutes: active.length > 1 ? null : intervalMinutesFromCron(shown?.cron),
       },
+      volume,
       budget: evaluateBudget(process.env, usage),
     }
   } catch {
-    return { schedule: null, budget: evaluateBudget(process.env, null) }
+    return { schedule: null, volume: null, budget: evaluateBudget(process.env, null) }
   }
 }
 
@@ -116,7 +118,7 @@ export async function GET() {
   const admin = supabaseAdmin
   const profile = resolveApifyProfile()
   const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
-  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule, budget }, apifyUsageRuns, ...queueCounts] = await Promise.all([
+  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule, volume, budget }, apifyUsageRuns, ...queueCounts] = await Promise.all([
     admin
       .from('apify_sync_runs')
       .select(
@@ -232,6 +234,8 @@ export async function GET() {
       profile: profile.id,
       profileReady: profile.ready,
       budget,
+      volume, // null = no se pudo leer la Task
+      usdPerPost: costPerPostUsd(apifyUsageRuns ?? [], all) ?? pricePer1000 / 1000,
       launchBlocked: launchBlockReason(process.env, budget),
       writable: profile.ready && process.env.VERCEL_ENV !== 'preview',
     },

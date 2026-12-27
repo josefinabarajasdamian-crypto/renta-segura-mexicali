@@ -2,8 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  checkBudget, createApifyControl, cronForInterval, enforceBudget, evaluateBudget,
-  INTERVAL_HOURS, intervalMinutesFromCron, launchBlockReason, windowMinutesForInterval,
+  checkBudget, costPerPostUsd, createApifyControl, cronForInterval, enforceBudget, evaluateBudget,
+  INTERVAL_HOURS, intervalMinutesFromCron, isResultsLimit, launchBlockReason, maxMonthlyCostUsd, windowMinutesForInterval,
 } from '../lib/apify-sync/control.ts'
 import { gapWarningMs } from '../lib/sync-gap.ts'
 
@@ -157,4 +157,38 @@ test('REGRESIÓN: cada 8 h el aviso de hueco no salta entre corridas', () => {
   const runs = Array.from({ length: 6 }, (_, i) => ({ run_kind: 'scheduled', started_at: new Date(i * 8 * H).toISOString() }))
   assert.ok(gapWarningMs(runs) < 8 * H, 'sin el intervalo, el tope de 6 h daba falsa alarma')
   assert.ok(gapWarningMs(runs, 480) > 8 * H)
+})
+
+test('publicaciones por grupo: cambia solo resultsLimit y es reversible', async () => {
+  const a = fakeApify()
+  assert.deepEqual(await a.control.taskVolume(), { resultsLimit: 30, groups: 1 })
+  assert.deepEqual(await a.control.setResultsLimit(9), { previous: 30, current: 9 })
+  assert.deepEqual(a.writes, [{ path: '/actor-tasks/task/input', body: { resultsLimit: 9 } }])
+  assert.equal(a.input.onlyPostsNewerThan, '70 minutes')
+  await a.control.setResultsLimit(30)
+  assert.equal(a.input.resultsLimit, 30)
+})
+
+test('publicaciones por grupo: no se cambia si el Schedule impone las suyas', async () => {
+  const a = fakeApify({ schedules: [sched('s1', { actions: [{ actorTaskId: 'task', input: { resultsLimit: 30 } }] })] })
+  await assert.rejects(a.control.setResultsLimit(9), /propio máximo/)
+  assert.equal(a.writes.length, 0)
+})
+
+test('publicaciones por grupo: solo enteros de 1 a 100', () => {
+  for (const v of [1, 9, 100]) assert.ok(isResultsLimit(v))
+  for (const v of [0, -1, 101, 2.5, '9', null, undefined, NaN]) assert.ok(!isResultsLimit(v))
+})
+
+test('costo: datos reales de diciembre → $0.007 por publicación; 9 por grupo al día cabe en $4', () => {
+  const extracted = [21, 32, 33, 34, 35, 41, 40, 33, 31, 34]
+  const at = (i: number, min: number) => new Date(Date.parse('2026-12-10T08:00:00Z') - i * 3_600_000 + min * 60_000).toISOString()
+  const usage = extracted.map((_, i) => ({ startedAt: at(i, 0), usageTotalUsd: 0.2346 }))
+  // Una corrida anterior, sin costo disponible, no debe diluir el promedio.
+  const runs = [...extracted, 500].map((n, i) => ({ started_at: at(i, 1), posts_extracted: n }))
+  const perPost = costPerPostUsd(usage, runs) as number
+  assert.equal(perPost.toFixed(4), '0.0070')
+  assert.equal(maxMonthlyCostUsd({ resultsLimit: 9, groups: 2 }, 1440, perPost), 3.79)
+  assert.equal(maxMonthlyCostUsd({ resultsLimit: null, groups: 2 }, 1440, perPost), null)
+  assert.equal(costPerPostUsd([], runs), null)
 })
