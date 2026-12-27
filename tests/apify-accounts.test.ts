@@ -225,3 +225,21 @@ test('límites de Vercel: valores inválidos se detectan', () => {
   assert.deepEqual(limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: ' 4 ' }), { budgetUsd: 4, invalid: false, autoPause: false, launchesDisabled: false })
   assert.equal(limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '-1' }).invalid, true)
 })
+
+test('comprobar la original: acepta el webhook ligado al Actor y distingue lo que falla', async () => {
+  const w = setup()
+  const hook = w.apify[ENV.APIFY_TOKEN].webhooks[0]
+  const check = async (patch: Record<string, unknown>) => {
+    Object.assign(hook, { isEnabled: true }, patch)
+    return (await w.service.check(O)).problems
+  }
+  assert.deepEqual(await check({ condition: { actorTaskId: 'taskO' } }), [])
+  assert.deepEqual(await check({ condition: { actorId: 'actor1', actorTaskId: null } }), [])
+  assert.match((await check({ condition: { actorId: 'otro' } }))[0], /otra Task u otro Actor/)
+  assert.match((await check({ condition: { actorId: 'actor1', actorTaskId: 'otra' } }))[0], /otra Task u otro Actor/)
+  assert.match((await check({ condition: { actorId: 'actor1' }, isEnabled: false }))[0], /desactivado/)
+  const [missing] = await check({ requestUrl: 'https://otro.sitio/hook' })
+  assert.match(missing, /No se encontró/)
+  assert.ok(!missing.includes('Preparar'), 'la original no tiene ese botón')
+  assert.deepEqual(w.log, [], 'comprobar nunca escribe en Apify')
+})
