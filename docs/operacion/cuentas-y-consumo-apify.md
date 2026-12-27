@@ -1,49 +1,60 @@
 # Cuentas de Apify, pausa y control de consumo
 
-Con las variables nuevas vacías, el sistema se comporta como antes: cuenta principal, sin tope y sin corte automático.
+Todo se administra en **Panel → Revisar importados → Supervisión de extracciones**. No hace falta tocar Vercel para cambiar de cuenta.
 
-## Qué controla cada cosa
+## Puesta en marcha
 
-| Necesidad | Dónde | Efecto |
-|---|---|---|
-| Pausar o reactivar | Panel → Supervisión de extracciones | Cambia solo `isEnabled` del Schedule |
-| Frecuencia (1, 2, 4, 6, 8, 12 o 24 h) | Mismo panel | Cambia el cron y la ventana de la Task. No activa ni pausa |
-| Publicaciones por grupo en cada corrida | Mismo panel | Cambia `resultsLimit` de la Task |
-| Tope por ciclo de facturación | `APIFY_MONTHLY_BUDGET_USD` | Al llegar, la app no lanza corridas ni permite reactivar |
-| Corte automático | `APIFY_BUDGET_AUTOPAUSE=1` | Al llegar al tope, pausa el Schedule |
-| Frenar los lanzamientos de la app | `APIFY_LAUNCHES_DISABLED=1` | Sin corridas manuales ni de recuperación. **No** detiene el Schedule |
-| Cuenta activa | `APIFY_ACTIVE_PROFILE` | `principal` o `alterna` |
+1. Aplicar `supabase/migrations/20261227120000_apify_accounts.sql` en Supabase. Es idempotente y usa Vault, que ya viene activo.
+2. Desplegar. Si se despliega antes, el sistema sigue funcionando con las variables de Vercel y el panel avisa que falta la migración.
 
-- El corte se evalúa al terminar cada corrida, así que el consumo puede pasar del tope por la corrida en curso. Conviene poner un tope menor al crédito (por ejemplo, 4 con un crédito de 5).
-- El corte nunca reactiva el Schedule. Al renovarse el ciclo hay que reactivarlo en el panel.
-- Con un tope definido, si Apify no informa el consumo, la app no lanza corridas.
-- "Procesar pendientes" sigue funcionando en todos los casos: no gasta crédito de Apify.
-- Las vistas previas no pueden modificar Apify, porque comparten la cuenta con producción.
-- Con más horas entre corridas, cada una trae más publicaciones. Si un grupo llega al máximo, trae solo las más recientes y el panel avisa de un hueco. Con un máximo bajo para ahorrar, ese aviso es esperado.
-- Apify cobra por publicación (unos $0.007 en diciembre de 2026). El costo del panel es un máximo: grupos × publicaciones × corridas. Con 2 grupos, 9 publicaciones y una corrida al día son unos $3.80 al mes.
+La cuenta de siempre aparece como "Cuenta principal", activa, con las credenciales y límites que ya tenía en Vercel.
 
-## Cuenta alterna
+## Cuentas
 
-> Los términos de Apify (4.3) no permiten crear ni usar varias cuentas personales sin su autorización. Por eso el perfil `alterna` se rechaza mientras `APIFY_ALT_AUTHORIZATION_REF` esté vacía. Escribe ahí la referencia de la respuesta de Apify (por ejemplo, el número de ticket). El sistema no puede verificarla: quien la escribe responde por ella.
+> Los términos de Apify (4.3) no permiten crear ni usar varias cuentas personales sin su autorización. Al registrar una cuenta adicional hay que confirmar que se tiene; quedan guardados el correo, la fecha y la referencia. El sistema no puede verificarla: responde quien confirma.
 
-No hay cambio automático de cuenta, ni por error ni por crédito agotado.
+| Acción | Qué hace |
+|---|---|
+| Agregar | Valida el token, lo cifra y crea en esa cuenta la Task (copia de la activa), el webhook y el Schedule **en pausa**. No gasta nada |
+| Usar esta cuenta | Comprueba la nueva, pausa la anterior y cambia. **No** enciende la nueva |
+| Comprobar conexión | Revisa token, Task, webhook y Schedule |
+| Preparar | Vuelve a crear lo que falte |
+| Editar | Nombre, tope, corte automático y token (solo de la misma cuenta de Apify) |
+| Eliminar | Pausa su Schedule y borra sus credenciales. Conserva el historial. No aplica a la original ni a la activa |
 
-### Preparar la cuenta (con la autorización en mano)
+- Hay **una sola cuenta activa** y el cambio es siempre manual. No hay cambio automático por crédito agotado ni por error.
+- Si no se puede pausar la cuenta anterior, no se cambia: habría dos gastando a la vez.
+- Una corrida que termina después del cambio sí se guarda: cada cuenta tiene su webhook y su secreto.
+- Si una cuenta inactiva lanza una corrida programada, se guarda lo extraído y se pausa su Schedule.
+- La original puede dejar de depender de Vercel: en Editar, guarda su token.
 
-1. En la cuenta nueva, crear la Task con el mismo actor y el mismo input que la original (grupos, `viewOption: CHRONOLOGICAL`, `resultsLimit`).
-2. Crear el webhook hacia `/api/webhooks/apify`, con los eventos `SUCCEEDED`, `FAILED`, `TIMED_OUT` y `ABORTED`, y la cabecera `x-apify-secret` con un secreto **distinto** al original.
-3. Crear el Schedule de la Task, **desactivado**.
-4. En Vercel, cargar `APIFY_ALT_TOKEN`, `APIFY_ALT_TASK_ID`, `APIFY_ALT_WEBHOOK_SECRET` y `APIFY_ALT_AUTHORIZATION_REF`. No tocar `APIFY_TOKEN`, `APIFY_TASK_ID` ni `APIFY_WEBHOOK_SECRET`.
+## Presupuesto
 
-### Cambiar de cuenta
+| Necesidad | Dónde |
+|---|---|
+| Tope y corte automático por cuenta | Panel → Editar |
+| Frecuencia y publicaciones por grupo de la cuenta activa | Panel |
+| Frenar todos los lanzamientos de la app | `APIFY_LAUNCHES_DISABLED=1` en Vercel. **No** detiene el Schedule |
 
-1. En el panel, **pausar** la extracción de la cuenta activa.
-2. Esperar a que no haya corridas "En curso". El webhook solo acepta la cuenta activa: una corrida que termine después del cambio no se ingiere.
-3. En Vercel, `APIFY_ACTIVE_PROFILE=alterna` y volver a desplegar.
-4. En el panel, comprobar la cuenta y el consumo. Después, elegir la frecuencia y reactivar.
+- **Bloqueo:** al llegar al tope no se puede lanzar ni reactivar.
+- **Advertencia:** si una corrida, o las que faltan hasta la renovación, pueden superar lo disponible, se pide confirmación. Se calcula con el costo máximo: grupos × publicaciones por grupo × costo por publicación medido.
+- "Saldo disponible" es lo que queda hasta el menor entre tu tope y el límite de consumo que informa Apify.
+- El corte se evalúa al terminar cada corrida: el consumo puede pasar del tope por la corrida en curso. Conviene un tope menor al crédito (4 con un crédito de 5).
+- El corte nunca reactiva. Al renovarse el ciclo hay que reactivar en el panel.
+- "Desde" respeta el máximo por grupo de la Task: trae las más recientes desde esa fecha, no todas.
+- "Procesar pendientes" no gasta crédito de Apify.
+- Las vistas previas no pueden modificar cuentas.
 
-### Volver a la original
+## Historial
 
-Los mismos pasos con `APIFY_ACTIVE_PROFILE=principal`. Sus variables, Task, Schedule y webhook siguen intactos. La cola, los puntos de control y el historial están en Supabase y no dependen de la cuenta.
+Cada corrida guarda su cuenta y su costo facturado. Apify solo conserva las corridas recientes, así que las antiguas pueden aparecer "sin dato". Todo lo anterior a la migración se asignó a la cuenta original.
 
-El historial de corridas no guarda de qué cuenta vino cada una. El consumo que muestra el panel es siempre el de la cuenta activa.
+## Seguridad
+
+- El token y el secreto del webhook se guardan en Supabase Vault. La tabla `apify_accounts` solo tiene referencias.
+- Solo `service_role` puede leerla. La API del panel exige sesión de operador y nunca devuelve credenciales.
+- El secreto del webhook lo genera el servidor y viaja en una cabecera, no en la URL.
+
+## Volver atrás
+
+En el panel, "Usar esta cuenta" sobre la principal. Para revertir el código basta con desplegar la versión anterior: las columnas y la tabla nuevas quedan sin uso. Si guardaste el token de la principal en el panel, comprueba antes que `APIFY_TOKEN` en Vercel siga vigente.

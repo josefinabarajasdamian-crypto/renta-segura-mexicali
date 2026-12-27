@@ -2,9 +2,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  checkBudget, costPerPostUsd, createApifyControl, cronForInterval, enforceBudget, evaluateBudget,
-  INTERVAL_HOURS, intervalMinutesFromCron, isResultsLimit, launchBlockReason, maxMonthlyCostUsd, windowMinutesForInterval,
+  budgetWarning, checkBudget, createApifyControl, cronForInterval, enforceBudget, evaluateBudget,
+  INTERVAL_HOURS, intervalMinutesFromCron, isResultsLimit, launchBlockReason, manualRunInput, maxMonthlyCostUsd, usdPerPostFrom, windowMinutesForInterval,
 } from '../lib/apify-sync/control.ts'
+import { limitsFromEnv } from '../lib/apify-sync/accounts.ts'
 import { gapWarningMs } from '../lib/sync-gap.ts'
 
 type Schedule = { id: string; isEnabled: boolean; cronExpression: string; actions: Array<Record<string, unknown>> }
@@ -111,42 +112,73 @@ test('un Schedule con su propia ventana no se cambia a medias', async () => {
   assert.equal(a.writes.length, 0)
 })
 
-const usage = (usedUsd: number) => ({ usedUsd, cycleStart: null, cycleEnd: null })
+const usage = (usedUsd: number, limitUsd: number | null = null, cycleEnd: string | null = null) => ({ usedUsd, limitUsd, cycleStart: null, cycleEnd })
 
 test('presupuesto: sin tope no bloquea; con tope y consumo desconocido sí', () => {
-  assert.equal(launchBlockReason({}, evaluateBudget({}, null)), null)
-  const env = { APIFY_MONTHLY_BUDGET_USD: '4' }
-  assert.equal(evaluateBudget(env, usage(3.1)).status, 'ok')
-  assert.equal(evaluateBudget(env, usage(3.2)).status, 'cerca')
-  assert.equal(launchBlockReason(env, evaluateBudget(env, usage(3.99))), null)
-  assert.match(launchBlockReason(env, evaluateBudget(env, usage(4))) ?? '', /tope mensual/)
-  assert.match(launchBlockReason(env, evaluateBudget(env, null)) ?? '', /consumo/)
-  const bad = { APIFY_MONTHLY_BUDGET_USD: 'cuatro' }
+  const none = limitsFromEnv({})
+  assert.equal(launchBlockReason(none, evaluateBudget(none, null)), null)
+  const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
+  assert.equal(evaluateBudget(four, usage(3.1)).status, 'ok')
+  assert.equal(evaluateBudget(four, usage(3.2)).status, 'cerca')
+  assert.equal(launchBlockReason(four, evaluateBudget(four, usage(3.99))), null)
+  assert.match(launchBlockReason(four, evaluateBudget(four, usage(4))) ?? '', /tope mensual/)
+  assert.match(launchBlockReason(four, evaluateBudget(four, null)) ?? '', /consumo/)
+  const bad = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: 'cuatro' })
   assert.match(launchBlockReason(bad, evaluateBudget(bad, usage(0))) ?? '', /número válido/)
-  assert.match(launchBlockReason({ APIFY_LAUNCHES_DISABLED: '1' }, evaluateBudget({}, null)) ?? '', /pausados/)
+  const off = limitsFromEnv({ APIFY_LAUNCHES_DISABLED: '1' })
+  assert.match(launchBlockReason(off, evaluateBudget(off, null)) ?? '', /pausados/)
+})
+
+const VOLUME = { resultsLimit: 9, groups: 2 }
+
+test('advertencia: compara el costo máximo con lo que queda (tope propio o límite de Apify)', () => {
+  const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
+  const run = (used: number, limit: number | null = 5) =>
+    budgetWarning({ mode: 'run', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(four, usage(used, limit)) })
+  assert.equal(run(3.8), null) // $0.126 cabe en $0.20
+  assert.match(run(3.9) ?? '', /hasta \$0\.13 y solo te quedan \$0\.10/)
+  // Sin tope propio manda el límite de Apify.
+  const none = limitsFromEnv({})
+  assert.match(budgetWarning({ mode: 'run', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(none, usage(4.95, 5)) }) ?? '', /\$0\.05/)
+  assert.match(budgetWarning({ mode: 'run', volume: { resultsLimit: null, groups: 2 }, usdPerPost: 0.007, budget: evaluateBudget(four, usage(0)) }) ?? '', /No se puede estimar/)
+  assert.equal(budgetWarning({ mode: 'run', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(none, null) }), null)
+})
+
+test('advertencia: las corridas programadas hasta la renovación', () => {
+  const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
+  const now = Date.parse('2026-12-28T00:00:00Z')
+  const plan = (intervalMinutes: number) =>
+    budgetWarning({ mode: 'schedule', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(four, usage(0, 5, '2027-01-27T00:00:00Z')), intervalMinutes, now })
+  assert.equal(plan(1440), null) // 30 × $0.126 = $3.78
+  assert.match(plan(720) ?? '', /60 corridas.*\$7\.56.*unas 31/)
+})
+
+test('REGRESIÓN: "Desde" respeta el máximo por grupo de la Task (antes pedía 100)', () => {
+  assert.deepEqual(manualRunInput('2026-12-10', VOLUME), { onlyPostsNewerThan: '2026-12-10', resultsLimit: 9, viewOption: 'CHRONOLOGICAL' })
+  assert.equal(manualRunInput('2026-12-10', null).resultsLimit, 9)
+  assert.deepEqual(manualRunInput(undefined, VOLUME), {})
 })
 
 test('sin tope definido no se consulta a Apify', async () => {
-  const state = await checkBudget({}, { monthlyUsage: () => assert.fail('no debía consultarse') })
+  const state = await checkBudget(limitsFromEnv({}), { monthlyUsage: () => assert.fail('no debía consultarse') })
   assert.equal(state.status, 'sin_tope')
 })
 
 test('corte automático: apagado por defecto, pausa solo al llegar al tope', async () => {
   const run = async (env: Record<string, string>, used: number) => {
     const a = fakeApify({ used })
-    return { alert: await enforceBudget(env, a.control), enabled: a.schedules[0].isEnabled }
+    return { alert: await enforceBudget(limitsFromEnv(env), a.control), enabled: a.schedules[0].isEnabled }
   }
   const on = { APIFY_MONTHLY_BUDGET_USD: '4', APIFY_BUDGET_AUTOPAUSE: '1' }
   assert.deepEqual(await run({ APIFY_MONTHLY_BUDGET_USD: '4' }, 9), { alert: null, enabled: true })
   assert.deepEqual(await run(on, 3.9), { alert: null, enabled: true })
-  assert.deepEqual(await run({ ...on, VERCEL_ENV: 'preview' }, 9), { alert: null, enabled: true })
   const cut = await run(on, 4.02)
   assert.equal(cut.enabled, false)
   assert.match(cut.alert ?? '', /Schedule pausado/)
 })
 
 test('corte automático: si Apify falla avisa y no lanza', async () => {
-  const env = { APIFY_MONTHLY_BUDGET_USD: '4', APIFY_BUDGET_AUTOPAUSE: '1' }
+  const env = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4', APIFY_BUDGET_AUTOPAUSE: '1' })
   assert.match((await enforceBudget(env, fakeApify({ fail: () => true }).control)) ?? '', /sin verificar/)
   const noPut = fakeApify({ used: 5, fail: (m) => m === 'PUT' })
   assert.match((await enforceBudget(env, noPut.control)) ?? '', /NO se pudo pausar/)
@@ -182,13 +214,12 @@ test('publicaciones por grupo: solo enteros de 1 a 100', () => {
 
 test('costo: datos reales de diciembre → $0.007 por publicación; 9 por grupo al día cabe en $4', () => {
   const extracted = [21, 32, 33, 34, 35, 41, 40, 33, 31, 34]
-  const at = (i: number, min: number) => new Date(Date.parse('2026-12-10T08:00:00Z') - i * 3_600_000 + min * 60_000).toISOString()
-  const usage = extracted.map((_, i) => ({ startedAt: at(i, 0), usageTotalUsd: 0.2346 }))
-  // Una corrida anterior, sin costo disponible, no debe diluir el promedio.
-  const runs = [...extracted, 500].map((n, i) => ({ started_at: at(i, 1), posts_extracted: n }))
-  const perPost = costPerPostUsd(usage, runs) as number
+  const runs = extracted.map((n) => ({ posts_extracted: n, cost_usd: 0.2346 as number | null }))
+  // Una corrida sin costo conocido no debe diluir el promedio.
+  runs.push({ posts_extracted: 500, cost_usd: null })
+  const perPost = usdPerPostFrom(runs)
   assert.equal(perPost.toFixed(4), '0.0070')
   assert.equal(maxMonthlyCostUsd({ resultsLimit: 9, groups: 2 }, 1440, perPost), 3.79)
   assert.equal(maxMonthlyCostUsd({ resultsLimit: null, groups: 2 }, 1440, perPost), null)
-  assert.equal(costPerPostUsd([], runs), null)
+  assert.equal(usdPerPostFrom([]), 0.007)
 })

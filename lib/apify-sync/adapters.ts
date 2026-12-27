@@ -2,6 +2,8 @@
 // Gemini). Solo servidor: usan service_role y APIFY_TOKEN.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
+import type { ApifyRunUsage } from './cost'
+import { usdPerPostFrom } from './control'
 import {
   NonRetryableError,
   type ApifyRunInfo,
@@ -23,7 +25,8 @@ function fail(context: string, error: { message?: string; code?: string } | null
   throw new Error(`${context}: ${error?.message ?? 'error desconocido'}${error?.code ? ` (${error.code})` : ''}`)
 }
 
-export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
+/** `accountId` identifica de qué cuenta es cada corrida (null: aún sin migración de cuentas). */
+export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string | null = null): SyncStore {
   return {
     async beginRun(apifyRunId, eventType) {
       const { data, error } = await admin
@@ -31,6 +34,10 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
         .single()
       if (error || !data) fail('begin_apify_sync_run', error)
       const row = data as { run_id: string; proceed: boolean; reason: string }
+      if (accountId) {
+        const { error: tagError } = await admin.from('apify_sync_runs').update({ account_id: accountId }).eq('id', row.run_id)
+        if (tagError) fail('apify_sync_runs (cuenta)', tagError)
+      }
       return { runId: row.run_id, proceed: row.proceed, reason: row.reason }
     },
 
@@ -208,10 +215,10 @@ export function createSupabaseSyncStore(admin: SupabaseClient): SyncStore {
     },
 
     async findStaleRuns(olderThanMinutes, limit) {
-      const { data, error } = await admin
-        .from('apify_sync_runs')
-        .select('apify_run_id')
-        .eq('status', 'running')
+      let query = admin.from('apify_sync_runs').select('apify_run_id').eq('status', 'running')
+      // Con el token de otra cuenta Apify respondería 404 y se darían por perdidas.
+      if (accountId) query = query.eq('account_id', accountId)
+      const { data, error } = await query
         .lt('started_at', new Date(Date.now() - olderThanMinutes * 60_000).toISOString())
         .order('started_at', { ascending: true })
         .limit(limit)
@@ -287,6 +294,46 @@ export async function resolveApifyTaskId(token: string, taskIdOrName: string): P
   if (!body.data?.id) throw new NonRetryableError('No se pudo resolver APIFY_TASK_ID')
   taskIdCache.set(taskIdOrName, body.data.id)
   return body.data.id
+}
+
+export interface TaskRunUsage extends ApifyRunUsage {
+  id: string
+}
+
+/** Corridas recientes de la Task con su costo facturado. */
+export async function fetchTaskRunUsage(token: string, taskId: string, limit = 1000): Promise<TaskRunUsage[]> {
+  const res = await apifyFetch(`/actor-tasks/${encodeURIComponent(taskId)}/runs?limit=${limit}&desc=true`, token, 5_000)
+  const items = ((await res.json())?.data?.items ?? []) as Array<{
+    id?: string
+    startedAt?: string
+    usageTotalUsd?: number | null
+    meta?: { origin?: string | null }
+  }>
+  return items
+    .filter((r): r is typeof r & { id: string; startedAt: string } => typeof r.id === 'string' && typeof r.startedAt === 'string')
+    .map((r) => ({ id: r.id, startedAt: r.startedAt, usageTotalUsd: r.usageTotalUsd, origin: r.meta?.origin ?? null }))
+}
+
+/** Guarda el costo de cada corrida: Apify solo conserva las recientes. Nunca lanza. */
+export async function saveRunCosts(admin: SupabaseClient, accountId: string | null, usage: TaskRunUsage[]): Promise<void> {
+  if (!accountId) return
+  const costs = Object.fromEntries(
+    usage.filter((u) => typeof u.usageTotalUsd === 'number' && u.usageTotalUsd >= 0).map((u) => [u.id, u.usageTotalUsd]),
+  )
+  if (Object.keys(costs).length === 0) return
+  const { error } = await admin.rpc('record_apify_run_costs', { p_account_id: accountId, p_costs: costs })
+  if (error) console.warn('No se pudo guardar el costo de las corridas:', error.message)
+}
+
+/** Costo por publicación medido en las últimas corridas con costo registrado. */
+export async function loadUsdPerPost(admin: SupabaseClient): Promise<number> {
+  const { data } = await admin
+    .from('apify_sync_runs')
+    .select('posts_extracted, cost_usd')
+    .not('cost_usd', 'is', null)
+    .order('started_at', { ascending: false })
+    .limit(50)
+  return usdPerPostFrom((data ?? []) as Array<{ posts_extracted: number; cost_usd: number | null }>)
 }
 
 export function createApifySource(token: string, taskId: string): ApifySource {

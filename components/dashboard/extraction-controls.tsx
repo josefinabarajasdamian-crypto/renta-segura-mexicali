@@ -1,9 +1,9 @@
 'use client'
 
 import { useState } from 'react'
-import { Loader2, Pause, Play } from 'lucide-react'
+import { Loader2, Pause, Play, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ApiError, apiFetchJson } from '@/lib/client-fetch'
+import { ApiError, postWithBudgetConfirm } from '@/lib/client-fetch'
 import {
   INTERVAL_HOURS,
   isIntervalHours,
@@ -22,11 +22,14 @@ export interface ExtractionControlState {
     intervalMinutes: number | null
   } | null
   control: {
-    profile: 'principal' | 'alterna' | null
-    profileReady: boolean
+    account: string
+    accountReady: boolean
     budget: BudgetState
     volume: TaskVolume | null
     usdPerPost: number
+    maxRunCostUsd: number | null
+    remainingUsd: number | null
+    budgetWarning: string | null
     launchBlocked: string | null
     writable: boolean
   }
@@ -52,13 +55,8 @@ export function ExtractionControls({
     setBusy(true)
     setNotice(null)
     try {
-      const res = await apiFetchJson<{ message?: string }>('/api/apify/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        timeoutMs: 30_000,
-      })
-      setNotice({ ok: true, text: res.message ?? 'Listo' })
+      const res = await postWithBudgetConfirm<{ message?: string }>('/api/apify/control', body, (w) => window.confirm(w), 30_000)
+      setNotice({ ok: true, text: res ? (res.message ?? 'Listo') : 'Sin cambios.' })
     } catch (err) {
       setNotice({ ok: false, text: err instanceof ApiError ? err.message : 'No se pudo completar la operación' })
     } finally {
@@ -81,11 +79,28 @@ export function ExtractionControls({
   return (
     <div className="space-y-2 rounded-xl border border-border p-3 text-xs">
       <p className="text-muted-foreground">
-        <span className="font-medium text-foreground">Cuenta de Apify:</span> {control.profile ?? 'inválida'}
-        {control.profileReady ? '' : ' (no lista)'} · <span className="font-medium text-foreground">Consumo del ciclo:</span>{' '}
+        <span className="font-medium text-foreground">Cuenta activa:</span> {control.account}
+        {control.accountReady ? '' : ' (no lista)'} · <span className="font-medium text-foreground">Consumo del ciclo:</span>{' '}
         {budgetText(control.budget)}
       </p>
+      {control.maxRunCostUsd !== null && (
+        <p className="text-muted-foreground">
+          <span className="font-medium text-foreground">Costo por corrida:</span> hasta ${control.maxRunCostUsd.toFixed(2)}
+          {control.remainingUsd !== null && (
+            <>
+              {' '}
+              · quedan ${control.remainingUsd.toFixed(2)}: alcanza para unas {Math.floor(control.remainingUsd / control.maxRunCostUsd)} corridas
+            </>
+          )}
+        </p>
+      )}
       {control.launchBlocked && <p className="text-destructive">{control.launchBlocked}</p>}
+      {control.budgetWarning && (
+        <p className="flex gap-1.5 rounded-lg bg-amber-500/10 px-3 py-2 text-amber-800 dark:text-amber-300">
+          <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+          {control.budgetWarning}
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         {schedule?.enabled ? (
           <Button
@@ -158,7 +173,7 @@ export function ExtractionControls({
           </select>
         </label>
       </div>
-      {!control.writable && control.profileReady && (
+      {!control.writable && control.accountReady && (
         <p className="text-muted-foreground">Solo lectura en vistas previas: comparten la cuenta con producción.</p>
       )}
       {notice && (

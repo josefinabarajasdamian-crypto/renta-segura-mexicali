@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { createServerClient } from '@supabase/ssr'
-import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
-import { isAdminEmail } from '@/lib/admin'
+import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
 import { drainQueue } from '@/lib/apify-sync/core'
 import {
@@ -12,7 +10,7 @@ import {
   resolveApifyTaskId,
 } from '@/lib/apify-sync/adapters'
 import { buildSyncConfig } from '@/lib/apify-sync/config'
-import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
+import { createAccountStore, loadAccount } from '@/lib/apify-sync/accounts'
 
 // Procesa la cola de publicaciones ya extraídas (fb_scraped_posts) que
 // siguen pendientes: no vuelve a raspar Facebook (no gasta resultados de
@@ -25,33 +23,8 @@ const TIME_BUDGET_MS = 30_000
 
 export async function POST() {
   const startedAt = Date.now()
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  if (!supabaseUrl || !supabaseAnonKey) {
-    return NextResponse.json({ error: 'Supabase no está configurado.' }, { status: 500 })
-  }
-
-  const cookieStore = await cookies()
-  const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll()
-      },
-      setAll() {
-        // Solo leemos la sesión para verificar quién llama.
-      },
-    },
-  })
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) {
-    return NextResponse.json({ error: 'Sesión expirada', code: 'no_session' }, { status: 401 })
-  }
-  if (!isAdminEmail(user.email)) {
-    return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
-  }
+  const auth = await requireAdmin()
+  if (auth.denied) return auth.denied
 
   const geminiKey = process.env.GEMINI_API_KEY
   if (!geminiKey) {
@@ -65,17 +38,19 @@ export async function POST() {
   }
 
   try {
-    // Con el perfil de Apify listo también recupera corridas interrumpidas
+    // Con la cuenta activa lista también recupera corridas interrumpidas
     // (re-lee su dataset, sin lanzar extracciones nuevas). Sin él, solo
     // clasifica la cola.
-    const { token: apifyToken, taskId: configuredTask } = resolveApifyProfile()
+    const account = await loadAccount(createAccountStore(supabaseAdmin), 'active').catch(() => null)
+    const apifyToken = account?.token ?? ''
+    const configuredTask = account?.taskId
     const taskId =
       apifyToken && configuredTask
         ? await resolveApifyTaskId(apifyToken, configuredTask).catch(() => '')
         : ''
     const stats = await drainQueue(
       {
-        store: createSupabaseSyncStore(supabaseAdmin),
+        store: createSupabaseSyncStore(supabaseAdmin, account?.id),
         apify: createApifySource(apifyToken, taskId),
         processor: createGeminiProcessor(supabaseAdmin, geminiKey),
         holder: `manual:${randomUUID()}`,

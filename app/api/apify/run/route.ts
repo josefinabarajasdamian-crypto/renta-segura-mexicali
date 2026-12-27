@@ -1,10 +1,16 @@
-import { createServerClient } from '@supabase/ssr'
-import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
-import { isAdminEmail } from '@/lib/admin'
+import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
-import { checkBudget, createApifyControl, launchBlockReason } from '@/lib/apify-sync/control'
-import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
+import { createAccountStore, loadAccount } from '@/lib/apify-sync/accounts'
+import { loadUsdPerPost } from '@/lib/apify-sync/adapters'
+import {
+  budgetWarning,
+  createApifyControl,
+  evaluateBudget,
+  FALLBACK_USD_PER_POST,
+  launchBlockReason,
+  manualRunInput,
+} from '@/lib/apify-sync/control'
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
@@ -18,49 +24,10 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 // descarta nada por fecha — lo extraído ya se pagó en Apify y entra a la
 // cola deduplicada.
 export async function POST(req: Request) {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  if (!supabaseUrl || !supabaseAnonKey) {
-    return NextResponse.json({ error: 'Supabase no está configurado.' }, { status: 500 })
-  }
+  const auth = await requireAdmin()
+  if (auth.denied) return auth.denied
 
-  const cookieStore = await cookies()
-  const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll()
-      },
-      setAll() {
-        // Solo leemos la sesión para verificar quién llama; no hace falta
-        // refrescar cookies en esta ruta.
-      },
-    },
-  })
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) {
-    return NextResponse.json({ error: 'Sesión expirada', code: 'no_session' }, { status: 401 })
-  }
-  if (!isAdminEmail(user.email)) {
-    return NextResponse.json({ error: 'No autorizado', code: 'not_admin' }, { status: 403 })
-  }
-
-  const profile = resolveApifyProfile()
-  if (!profile.ready) {
-    return NextResponse.json(
-      { error: `Falta configurar en las variables de entorno de Vercel: ${profile.problems.join(', ')}.` },
-      { status: 500 },
-    )
-  }
-  const { token: apifyToken, taskId } = profile
-
-  // Freno de gasto: pausa de lanzamientos y tope mensual (si está definido).
-  const blocked = launchBlockReason(process.env, await checkBudget(process.env, createApifyControl(apifyToken, taskId)))
-  if (blocked) return NextResponse.json({ error: blocked, code: 'launch_blocked' }, { status: 409 })
-
-  let body: { from?: string; to?: string } = {}
+  let body: { from?: string; to?: string; confirm?: boolean } = {}
   try {
     body = await req.json()
   } catch {
@@ -70,12 +37,43 @@ export async function POST(req: Request) {
   const from = body.from && DATE_RE.test(body.from) ? body.from : undefined
   const to = body.to && DATE_RE.test(body.to) ? body.to : undefined
 
+  let account
+  try {
+    account = await loadAccount(supabaseAdmin && createAccountStore(supabaseAdmin), 'active')
+  } catch (err) {
+    console.error('No se pudo leer la cuenta activa de Apify:', err instanceof Error ? err.message : err)
+    return NextResponse.json({ error: 'No se pudo leer la cuenta activa de Apify. Intenta de nuevo.' }, { status: 502 })
+  }
+  if (!account?.ready) {
+    return NextResponse.json(
+      { error: `La cuenta activa de Apify no está lista: ${account?.problems.join(', ') ?? 'no hay ninguna activa'}.` },
+      { status: 500 },
+    )
+  }
+  const { token: apifyToken, taskId, limits } = account
+
+  // Freno de gasto: pausa de lanzamientos y tope mensual (si está definido).
+  const control = createApifyControl(apifyToken, taskId)
+  const [usage, volume, usdPerPost] = await Promise.all([
+    control.monthlyUsage().catch(() => null),
+    control.taskVolume().catch(() => null),
+    supabaseAdmin ? loadUsdPerPost(supabaseAdmin) : FALLBACK_USD_PER_POST,
+  ])
+  const budget = evaluateBudget(limits, usage)
+  const blocked = launchBlockReason(limits, budget)
+  if (blocked) return NextResponse.json({ error: blocked, code: 'launch_blocked' }, { status: 409 })
+
   // Con "Desde", el input es explícito y la solicitud se puede reconocer
   // por él si el webhook llega antes del vínculo. Sin "Desde" corre con el
   // input de la Task y solo se vincula por apify_run_id (paso 2).
-  const runInput: Record<string, unknown> = from
-    ? { onlyPostsNewerThan: from, resultsLimit: 100, viewOption: 'CHRONOLOGICAL' }
-    : {}
+  const runInput = manualRunInput(from, volume)
+
+  // Puede superar lo disponible: se avisa y solo sigue si el operador confirma.
+  if (body.confirm !== true) {
+    const planned = volume && typeof runInput.resultsLimit === 'number' ? { ...volume, resultsLimit: runInput.resultsLimit } : volume
+    const warning = budgetWarning({ mode: 'run', volume: planned, usdPerPost, budget })
+    if (warning) return NextResponse.json({ error: warning, code: 'budget_warning' }, { status: 409 })
+  }
 
   // 1. Registrar la solicitud ANTES de lanzar (status 'launching'). Antes
   // se insertaba después: si el webhook llegaba primero, la corrida se
@@ -127,7 +125,9 @@ export async function POST(req: Request) {
 
   return NextResponse.json({
     success: true,
-    message: 'Extracción iniciada. Puede tardar uno o dos minutos en terminar.',
+    message: from
+      ? `Extracción iniciada: hasta ${runInput.resultsLimit} publicaciones por grupo, las más recientes desde ${from}.`
+      : 'Extracción iniciada. Puede tardar uno o dos minutos en terminar.',
     runId,
   })
 }

@@ -8,6 +8,7 @@ import { ApiError, apiFetchJson, describeFailure } from '@/lib/client-fetch'
 import type { SchemaReport } from '@/lib/apify-sync/schema-check'
 import { cn } from '@/lib/utils'
 import { gapWarningMs, isGapGroup } from '@/lib/sync-gap'
+import { ApifyAccounts } from '@/components/dashboard/apify-accounts'
 import { ExtractionControls, type ExtractionControlState } from '@/components/dashboard/extraction-controls'
 
 interface DiagLine {
@@ -85,6 +86,9 @@ async function runDiagnostics(): Promise<DiagLine[]> {
 interface SyncRun {
   id: string
   apify_run_id: string
+  /** Ausentes hasta aplicar la migración de cuentas. */
+  account_id?: string | null
+  cost_usd?: number | string | null
   run_kind: 'scheduled' | 'manual' | 'recovery'
   apify_status: string | null
   status: 'running' | 'succeeded' | 'partial' | 'failed' | 'skipped'
@@ -225,11 +229,13 @@ export function SyncMonitor() {
   const [loading, setLoading] = useState(false)
   const [diag, setDiag] = useState<DiagLine[] | null>(null)
   const [diagRunning, setDiagRunning] = useState(false)
+  const [accounts, setAccounts] = useState<Array<{ id: string; label: string }>>([])
+  const [runsAccount, setRunsAccount] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const body = await apiFetchJson<SyncStatus>('/api/apify/sync-status', { timeoutMs: 20_000 })
+      const body = await apiFetchJson<SyncStatus>(`/api/apify/sync-status${runsAccount ? `?account=${runsAccount}` : ''}`, { timeoutMs: 20_000 })
       setData(body)
       setError(null)
     } catch (err) {
@@ -237,11 +243,11 @@ export function SyncMonitor() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [runsAccount])
 
   useEffect(() => {
-    if (open && !data) void load()
-  }, [open, data, load])
+    if (open) void load()
+  }, [open, load])
 
   const now = Date.now()
   const gapThreshold = gapWarningMs(data?.runs ?? [], data?.schedule?.enabled ? data.schedule.intervalMinutes : null)
@@ -264,7 +270,7 @@ export function SyncMonitor() {
 
       {open && (
         <div className="space-y-4 border-t border-border px-4 py-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             {data ? (
               <div className="flex flex-wrap gap-2 text-xs">
                 <span className="rounded-full bg-muted px-2.5 py-1">En cola: {data.queue.pending}</span>
@@ -277,7 +283,7 @@ export function SyncMonitor() {
             ) : (
               <span />
             )}
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
                 size="sm"
@@ -330,6 +336,8 @@ export function SyncMonitor() {
                 control={data.control}
                 onChanged={load}
               />
+
+              <ApifyAccounts onChanged={load} onAccounts={setAccounts} />
 
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat label="Última exitosa" value={formatDate(data.lastSuccessAt)} />
@@ -391,8 +399,10 @@ export function SyncMonitor() {
                 <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
                   {gapGroups.length} grupo(s) con hueco o sin extracción exitosa reciente
                   {data.activeRecoveries > 0 ? ` · ${data.activeRecoveries} recuperación(es) en curso` : ''}. Si la
-                  recuperación automática está desactivada o el grupo está bloqueado, lanza una extracción con fecha
-                  &quot;Desde&quot; anterior al checkpoint.
+                  recuperación automática está desactivada, puedes lanzar una extracción con &quot;Desde&quot;: trae como
+                  máximo {data.control.volume?.resultsLimit ?? 9} publicaciones por grupo, las más recientes
+                  {data.control.maxRunCostUsd !== null ? `, y cuesta hasta $${data.control.maxRunCostUsd.toFixed(2)}` : ''}. Con un
+                  límite bajo este aviso es normal.
                 </p>
               )}
 
@@ -442,14 +452,31 @@ export function SyncMonitor() {
               </div>
 
               <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Últimas corridas
-                </h3>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Últimas corridas</h3>
+                  {accounts.length > 1 && (
+                    <select
+                      aria-label="Filtrar corridas por cuenta"
+                      className="rounded-lg border border-border bg-background px-2 py-1 text-xs text-foreground"
+                      value={runsAccount}
+                      onChange={(e) => setRunsAccount(e.target.value)}
+                    >
+                      <option value="">Todas las cuentas</option>
+                      {accounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead className="text-left text-muted-foreground">
                       <tr>
                         <th className="py-1 pr-3 font-medium">Inicio</th>
+                        <th className="py-1 pr-3 font-medium">Cuenta</th>
+                        <th className="py-1 pr-3 font-medium">Costo</th>
                         <th className="py-1 pr-3 font-medium">Tipo</th>
                         <th className="py-1 pr-3 font-medium">Estado</th>
                         <th className="py-1 pr-3 font-medium">Duración</th>
@@ -467,6 +494,10 @@ export function SyncMonitor() {
                           <td className="py-1.5 pr-3" title={`Apify ${r.apify_run_id} · ${r.webhook_deliveries} entrega(s)`}>
                             {formatDate(r.started_at)}
                           </td>
+                          <td className="py-1.5 pr-3">
+                            {r.account_id ? (accounts.find((a) => a.id === r.account_id)?.label ?? 'Eliminada') : '—'}
+                          </td>
+                          <td className="py-1.5 pr-3 tabular-nums">{r.cost_usd == null ? '—' : `$${Number(r.cost_usd).toFixed(3)}`}</td>
                           <td className="py-1.5 pr-3">{KIND_LABEL[r.run_kind] ?? r.run_kind}</td>
                           <td className="py-1.5 pr-3">
                             <span className={cn('rounded-full px-2 py-0.5 font-medium', STATUS_STYLE[r.status])}>

@@ -25,11 +25,14 @@ export type ApiFailureKind =
 export class ApiError extends Error {
   readonly kind: ApiFailureKind
   readonly status?: number
-  constructor(kind: ApiFailureKind, message: string, status?: number) {
+  /** Código de la app en el cuerpo de la respuesta (p. ej. budget_warning). */
+  readonly code?: string
+  constructor(kind: ApiFailureKind, message: string, status?: number, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.kind = kind
     this.status = status
+    this.code = code
   }
 }
 
@@ -129,11 +132,36 @@ export async function apiFetchJson<T = Record<string, unknown>>(url: string, opt
     if (kind) {
       console.error('[api]', { path, kind, status: res.status, ms: Date.now() - started })
       const detail = kind === 'server' || kind === 'schema_incomplete' ? (body?.error ?? MESSAGES[kind]) : MESSAGES[kind]
-      throw new ApiError(kind, detail, res.status)
+      throw new ApiError(kind, detail, res.status, body?.code)
     }
     return (body ?? {}) as T
   } finally {
     clearTimeout(timer)
     callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+}
+
+/**
+ * POST que puede responder "esto puede superar tu presupuesto": pregunta y, si el
+ * operador acepta, repite con confirm: true. Devuelve null si no acepta.
+ */
+export async function postWithBudgetConfirm<T>(
+  url: string,
+  body: Record<string, unknown>,
+  ask: (warning: string) => boolean,
+  timeoutMs = 60_000,
+): Promise<T | null> {
+  const post = (payload: Record<string, unknown>) =>
+    apiFetchJson<T>(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs,
+    })
+  try {
+    return await post(body)
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.code !== 'budget_warning') throw err
+    return ask(`Advertencia de presupuesto\n\n${err.message}\n\n¿Continuar de todos modos?`) ? post({ ...body, confirm: true }) : null
   }
 }
