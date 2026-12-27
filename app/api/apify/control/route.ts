@@ -8,11 +8,12 @@ import {
   ControlError,
   createApifyControl,
   isIntervalHours,
+  isResultsLimit,
   launchBlockReason,
 } from '@/lib/apify-sync/control'
 import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
 
-// Pausa, reactivación y frecuencia del Schedule de Apify (solo operador).
+// Pausa, reactivación, frecuencia y volumen del Schedule de Apify (solo operador).
 // Modifica recursos reales de la cuenta activa, por eso solo responde a una
 // acción explícita del panel. Nunca crea ni elimina nada.
 export const maxDuration = 30
@@ -43,9 +44,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'El control de Apify está deshabilitado en las vistas previas.' }, { status: 409 })
   }
 
-  const body = (await req.json().catch(() => null)) as { action?: unknown; hours?: unknown } | null
+  const body = (await req.json().catch(() => null)) as { action?: unknown; hours?: unknown; limit?: unknown } | null
   const action = body?.action
-  if (action !== 'pause' && action !== 'resume' && action !== 'set_interval') {
+  if (action !== 'pause' && action !== 'resume' && action !== 'set_interval' && action !== 'set_limit') {
     return NextResponse.json({ error: 'Acción no válida' }, { status: 400 })
   }
 
@@ -69,6 +70,17 @@ export async function POST(req: Request) {
       return NextResponse.json({
         success: true,
         message: `Frecuencia: cada ${body.hours} h, ventana de ${result.current.window}. Antes: ${result.previous.cron} con ventana ${result.previous.window ?? 'sin definir'}.`,
+        ...result,
+      })
+    }
+
+    if (action === 'set_limit') {
+      if (!isResultsLimit(body?.limit)) return NextResponse.json({ error: 'Cantidad no válida' }, { status: 400 })
+      const result = await control.setResultsLimit(body.limit)
+      console.info('[apify-control]', { action, profile: profile.id, ...result })
+      return NextResponse.json({
+        success: true,
+        message: `Máximo por grupo: ${result.current} publicaciones por corrida. Antes: ${result.previous ?? 'sin definir'}.`,
         ...result,
       })
     }

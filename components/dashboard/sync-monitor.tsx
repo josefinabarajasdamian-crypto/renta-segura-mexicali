@@ -328,7 +328,6 @@ export function SyncMonitor() {
               <ExtractionControls
                 schedule={data.schedule}
                 control={data.control}
-                avgPerRunUsd={data.apifyCost.real?.avgPerRunUsd ?? null}
                 onChanged={load}
               />
 
