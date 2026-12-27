@@ -2,7 +2,7 @@
 // directos: recibe el almacén y el fetch, para probarlo de punta a punta.
 import { AccountStoreError, accountLimits, resolveAccount, type AccountRow, type AccountStore, type ApifyAccount, type Env } from './accounts.ts'
 import { ControlError, createApifyCall, createApifyControl, evaluateBudget, launchBlockReason, remainingUsd, type FetchLike, type MonthlyUsage } from './control.ts'
-import { createPausedSchedule, ensureTask, ensureWebhook, hasWebhook, readIdentity, readTaskTemplate, webhookUrl } from './provision.ts'
+import { createPausedSchedule, ensureTask, ensureWebhook, originalWebhookProblem, readIdentity, readTaskTemplate, webhookProblem, webhookUrl } from './provision.ts'
 
 export interface ServiceDeps {
   store: AccountStore
@@ -121,11 +121,12 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         if (account.taskId) {
           try {
             const taskId = await ensureTask(api, account.taskId, () => Promise.reject(new Error('sin plantilla')))
-            // La original se configuró a mano, con la URL sin identificador.
-            const url = row.is_original ? null : webhookUrl(baseUrl, id)
-            if (!(await hasWebhook(api, taskId, url))) problems.push('Falta el webhook hacia Renta Segura: usa "Preparar".')
+            const webhook = row.is_original
+              ? await originalWebhookProblem(api, taskId)
+              : await webhookProblem(api, taskId, webhookUrl(baseUrl, id))
+            if (webhook) problems.push(webhook)
             const schedules = await createApifyControl(account.token, taskId, { fetchImpl }).listTaskSchedules()
-            if (schedules.length === 0) problems.push('Falta el Schedule: usa "Preparar".')
+            if (schedules.length === 0) problems.push(row.is_original ? 'La Task no tiene un Schedule en Apify.' : 'Falta el Schedule: usa "Preparar".')
           } catch (err) {
             problems.push(`Task: ${explain(err)}`)
           }

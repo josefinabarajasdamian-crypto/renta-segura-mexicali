@@ -57,20 +57,44 @@ export async function ensureTask(call: ApifyCall, taskId: string | null, templat
 interface RawWebhook {
   id: string
   requestUrl?: string
-  condition?: { actorTaskId?: string | null }
+  isEnabled?: boolean
+  condition?: { actorId?: string | null; actorTaskId?: string | null }
 }
 
-async function projectWebhooks(call: ApifyCall, taskId: string): Promise<RawWebhook[]> {
+/** Todos los webhooks de la cuenta que apuntan al proyecto. */
+async function listProjectWebhooks(call: ApifyCall): Promise<RawWebhook[]> {
   const list = await call<{ data?: { items?: RawWebhook[] } }>('/webhooks?limit=1000&desc=true')
-  return (list.data?.items ?? []).filter(
-    (w) => w.condition?.actorTaskId === taskId && (w.requestUrl ?? '').includes(WEBHOOK_PATH),
-  )
+  return (list.data?.items ?? []).filter((w) => (w.requestUrl ?? '').includes(WEBHOOK_PATH))
 }
 
-/** `expectedUrl` null: basta con que exista uno hacia el proyecto (cuenta original). */
-export async function hasWebhook(call: ApifyCall, taskId: string, expectedUrl: string | null): Promise<boolean> {
-  const hooks = await projectWebhooks(call, taskId)
-  return hooks.some((w) => expectedUrl === null || w.requestUrl === expectedUrl)
+const DISABLED = 'El webhook hacia Renta Segura está desactivado en Apify. Actívalo en la Task, pestaña Integrations.'
+const allDisabled = (hooks: RawWebhook[]) => hooks.every((w) => w.isEnabled === false)
+
+/**
+ * Cuentas del panel: el webhook lo creó `ensureWebhook`, ligado a la Task y con
+ * URL exacta. Devuelve el problema encontrado, o null si está bien.
+ */
+export async function webhookProblem(call: ApifyCall, taskId: string, expectedUrl: string): Promise<string | null> {
+  const own = (await listProjectWebhooks(call)).filter((w) => w.condition?.actorTaskId === taskId && w.requestUrl === expectedUrl)
+  if (own.length === 0) return 'Falta el webhook hacia Renta Segura: usa "Preparar".'
+  return allDisabled(own) ? DISABLED : null
+}
+
+/**
+ * Cuenta original, configurada a mano: el webhook puede estar ligado a la Task
+ * o al Actor (que también avisa de las corridas de sus Tasks). Devuelve el
+ * problema encontrado, o null si está bien.
+ */
+export async function originalWebhookProblem(call: ApifyCall, taskId: string): Promise<string | null> {
+  const [hooks, task] = await Promise.all([
+    listProjectWebhooks(call),
+    call<{ data?: { actId?: string } }>(`/actor-tasks/${encodeURIComponent(taskId)}`),
+  ])
+  if (hooks.length === 0) return 'No se encontró en Apify un webhook hacia Renta Segura. Revísalo en la Task, pestaña Integrations.'
+  const actId = task.data?.actId
+  const own = hooks.filter(({ condition: c }) => c?.actorTaskId === taskId || (!c?.actorTaskId && !!actId && c?.actorId === actId))
+  if (own.length === 0) return 'Hay un webhook hacia Renta Segura, pero está ligado a otra Task u otro Actor.'
+  return allDisabled(own) ? DISABLED : null
 }
 
 export function webhookUrl(baseUrl: string, accountId: string): string {
@@ -85,7 +109,7 @@ export async function ensureWebhook(call: ApifyCall, taskId: string, url: string
     requestUrl: url,
     headersTemplate: JSON.stringify({ 'x-apify-secret': secret }),
   }
-  const [existing] = await projectWebhooks(call, taskId)
+  const existing = (await listProjectWebhooks(call)).find((w) => w.condition?.actorTaskId === taskId)
   if (existing) await call(`/webhooks/${encodeURIComponent(existing.id)}`, 'PUT', payload)
   else await call('/webhooks', 'POST', payload)
 }
