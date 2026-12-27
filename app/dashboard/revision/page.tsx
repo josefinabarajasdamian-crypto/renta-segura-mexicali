@@ -1,6 +1,6 @@
 'use client'
 
-import { ApiError, apiFetchJson } from '@/lib/client-fetch'
+import { ApiError, apiFetchJson, postWithBudgetConfirm } from '@/lib/client-fetch'
 import { useMemo, useState } from 'react'
 import Link from 'next/link'
 import {
@@ -366,13 +366,12 @@ export default function RevisionPage() {
   async function handleRunExtraction() {
     setRunningExtraction(true)
     try {
-      const data = await apiFetchJson<Record<string, unknown>>('/api/apify/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: fromDate || undefined, to: toDate || undefined }),
-        timeoutMs: 60_000,
-      })
-      toast.show((data.message as string) || 'Extracción iniciada')
+      const data = await postWithBudgetConfirm<{ message?: string }>(
+        '/api/apify/run',
+        { from: fromDate || undefined, to: toDate || undefined },
+        (warning) => window.confirm(warning),
+      )
+      toast.show(data ? data.message || 'Extracción iniciada' : 'Extracción cancelada')
     } catch (err) {
       toast.show(describeRequestError(err, 'No se pudo iniciar la extracción'))
     } finally {

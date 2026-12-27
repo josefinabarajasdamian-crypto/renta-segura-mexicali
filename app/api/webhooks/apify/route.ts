@@ -7,11 +7,13 @@ import {
   createApifySource,
   createGeminiProcessor,
   createSupabaseSyncStore,
+  fetchTaskRunUsage,
   resolveApifyTaskId,
+  saveRunCosts,
 } from '@/lib/apify-sync/adapters'
 import { buildSyncConfig, missingWebhookConfig } from '@/lib/apify-sync/config'
 import { checkBudget, createApifyControl, enforceBudget, launchBlockReason } from '@/lib/apify-sync/control'
-import { resolveApifyProfile } from '@/lib/apify-sync/profiles'
+import { createAccountStore, loadAccount, type ApifyAccount } from '@/lib/apify-sync/accounts'
 
 export const maxDuration = 60
 
@@ -21,6 +23,7 @@ export const maxDuration = 60
 // (fb_scraped_posts) y lo toma la siguiente corrida o el botón "Procesar
 // pendientes".
 const TIME_BUDGET_MS = 30_000
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 // Comparación en tiempo constante (un !== filtra por tiempo cuántos
 // caracteres coinciden).
@@ -41,14 +44,27 @@ function testPayloadsAllowed(): boolean {
 export async function POST(req: Request) {
   const startedAt = Date.now()
 
+  // Cada cuenta tiene su propio webhook (?account=<id>) y su propio secreto; la
+  // original usa la URL sin identificador. Se acepta aunque ya no sea la activa:
+  // una corrida que termina después del cambio ya se pagó.
+  const accountId = new URL(req.url).searchParams.get('account')
+  if (accountId !== null && !UUID.test(accountId)) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
+  let account: ApifyAccount | null
+  try {
+    account = await loadAccount(supabaseAdmin && createAccountStore(supabaseAdmin), accountId ? { id: accountId } : 'original')
+  } catch (err) {
+    console.error('Webhook de Apify: no se pudo leer la cuenta', err instanceof Error ? err.message : err)
+    return NextResponse.json({ error: 'No se pudo procesar el webhook' }, { status: 503 })
+  }
+  if (!account) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
+
   // Fail-closed: sin la configuración de seguridad completa no se acepta nada.
-  const profile = resolveApifyProfile()
-  const missing = missingWebhookConfig(profile)
+  const missing = missingWebhookConfig(account)
   if (missing.length > 0 || !supabaseAdmin) {
     console.error('Webhook de Apify rechazado: falta configuración', missing)
     return NextResponse.json({ error: 'Webhook no configurado' }, { status: 503 })
   }
-  if (!isValidSecret(req.headers.get('x-apify-secret'), profile.webhookSecret)) {
+  if (!isValidSecret(req.headers.get('x-apify-secret'), account.webhookSecret)) {
     return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
   }
 
@@ -59,7 +75,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Cuerpo de la solicitud inválido' }, { status: 400 })
   }
 
-  const apifyToken = profile.token
+  const apifyToken = account.token
   const geminiKey = process.env.GEMINI_API_KEY as string
   const eventData = body?.eventData as { actorRunId?: string } | undefined
   const resource = body?.resource as { id?: string } | undefined
@@ -67,20 +83,20 @@ export async function POST(req: Request) {
 
   if (apifyRunId) {
     try {
-      const taskId = await resolveApifyTaskId(apifyToken, profile.taskId)
+      const taskId = await resolveApifyTaskId(apifyToken, account.taskId)
       const config = buildSyncConfig(taskId, startedAt + TIME_BUDGET_MS + 5_000)
       // Las recuperaciones cuestan dinero: respetan la pausa y el tope.
       if (config.recovery.enabled) {
-        const budget = await checkBudget(process.env, createApifyControl(apifyToken, taskId, { timeoutMs: 5_000 }))
-        const blocked = launchBlockReason(process.env, budget)
-        if (blocked) {
-          console.warn('Recuperación automática omitida:', blocked)
+        const budget = await checkBudget(account.limits, createApifyControl(apifyToken, taskId, { timeoutMs: 5_000 }))
+        const blocked = launchBlockReason(account.limits, budget)
+        if (blocked || !account.isActive) {
+          console.warn('Recuperación automática omitida:', blocked ?? 'la cuenta no es la activa')
           config.recovery = { ...config.recovery, enabled: false }
         }
       }
       const result = await runIncrementalSync(
         {
-          store: createSupabaseSyncStore(supabaseAdmin),
+          store: createSupabaseSyncStore(supabaseAdmin, account.id),
           apify: createApifySource(apifyToken, taskId),
           processor: createGeminiProcessor(supabaseAdmin, geminiKey),
           holder: `${apifyRunId}:${randomUUID()}`,
@@ -91,8 +107,22 @@ export async function POST(req: Request) {
       if (result.rejected) {
         return NextResponse.json({ error: 'Corrida no autorizada para esta Task' }, { status: 403 })
       }
+      // Apify conserva solo las corridas recientes: el costo se guarda aquí.
+      await fetchTaskRunUsage(apifyToken, taskId, 20)
+        .then((usage) => saveRunCosts(supabaseAdmin as NonNullable<typeof supabaseAdmin>, account.id, usage))
+        .catch(() => undefined)
       // Después de guardar lo extraído: el corte nunca descarta datos pagados.
-      const budgetAlert = await enforceBudget(process.env, createApifyControl(apifyToken, taskId))
+      // Una vista previa comparte la cuenta con producción: no la modifica.
+      let budgetAlert: string | null = null
+      if (process.env.VERCEL_ENV !== 'preview') {
+        const control = createApifyControl(apifyToken, taskId)
+        if (account.isActive) budgetAlert = await enforceBudget(account.limits, control)
+        else {
+          // Solo la cuenta activa debe tener extracciones programadas.
+          const paused = await control.setEnabled(false).catch(() => null)
+          if (paused?.changed.length) budgetAlert = `"${account.label}" no es la cuenta activa: su Schedule se pausó`
+        }
+      }
       if (budgetAlert) console.warn('[apify-presupuesto]', budgetAlert)
       // 5xx → Apify reenvía el webhook (la ingesta es idempotente).
       return NextResponse.json(

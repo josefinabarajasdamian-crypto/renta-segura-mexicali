@@ -205,7 +205,14 @@ create policy "profiles_update_own" on public.profiles
 create or replace view public.profiles_public as
 select id, full_name, role, is_verified from public.profiles;
 
+-- Supabase concede ALL por defecto: la vista queda solo de lectura.
+revoke all on public.profiles_public from public, anon, authenticated;
 grant select on public.profiles_public to anon, authenticated;
+
+-- is_verified y role no los puede tocar el propio usuario.
+revoke all on public.profiles from public, anon, authenticated;
+grant select on public.profiles to authenticated;
+grant update (full_name, phone) on public.profiles to authenticated;
 
 -- Crea el perfil automáticamente cuando alguien se registra en Supabase Auth.
 create or replace function public.handle_new_user()

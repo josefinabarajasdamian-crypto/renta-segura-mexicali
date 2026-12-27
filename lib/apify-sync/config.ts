@@ -1,5 +1,4 @@
 // Configuración del motor desde variables de entorno (solo servidor).
-import { resolveApifyProfile, type ApifyProfile } from './profiles'
 import { DEFAULT_RECOVERY_CONFIG, DEFAULT_SYNC_CONFIG, parseResultsLimitScope, type SyncConfig } from './core'
 
 function intEnv(name: string, fallback: number): number {
@@ -8,13 +7,13 @@ function intEnv(name: string, fallback: number): number {
 }
 
 /** Variables obligatorias para el webhook. Si falta alguna se rechaza todo (fail-closed). */
-export function missingWebhookConfig(profile: ApifyProfile = resolveApifyProfile()): string[] {
+export function missingWebhookConfig(account: { problems: string[] }): string[] {
   const required = [
     'GEMINI_API_KEY',
     'NEXT_PUBLIC_SUPABASE_URL',
     'SUPABASE_SERVICE_ROLE_KEY',
   ]
-  return [...profile.problems, ...required.filter((k) => !process.env[k])]
+  return [...account.problems, ...required.filter((k) => !process.env[k])]
 }
 
 export function buildSyncConfig(expectedTaskId: string, processingDeadlineMs: number): SyncConfig {
