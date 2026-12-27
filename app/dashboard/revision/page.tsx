@@ -37,6 +37,7 @@ import {
   type Property,
   type Demand,
 } from '@/lib/store'
+import { normalizeWhatsapp } from '@/lib/whatsapp'
 import { cn } from '@/lib/utils'
 
 function SourceBadge({ source }: { source?: string }) {
@@ -197,9 +198,11 @@ function PendingPropertyCard({
           </>
         )}
 
-        {property.whatsapp && (
-          <p className="text-xs text-muted-foreground">WhatsApp: {property.whatsapp}</p>
-        )}
+        <p className="text-xs text-muted-foreground">
+          {normalizeWhatsapp(property.whatsapp)
+            ? `WhatsApp: ${property.whatsapp}`
+            : 'Sin WhatsApp válido: se mostrará el enlace a Facebook.'}
+        </p>
         <ImportMeta
           sourceGroup={property.sourceGroup}
           postedAt={property.postedAt}

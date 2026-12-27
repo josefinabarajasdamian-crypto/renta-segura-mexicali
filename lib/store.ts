@@ -5,6 +5,11 @@ import { ensureUpdated } from './approval'
 import { hiddenReason, isPubliclyVisible, type HiddenReason } from './listing-expiry'
 import { useEffect, useState } from 'react'
 import { supabase, isSupabaseConfigured } from '@/lib/supabase'
+import { debounce } from './debounce'
+
+// Aprobar 50 anuncios seguidos emite 50 eventos: sin agruparlos, cada visitante
+// conectado volvía a descargar el directorio completo 50 veces.
+const REALTIME_DEBOUNCE_MS = 1500
 
 export type PropertyStatus = 'Disponible' | 'En Trato' | 'Rentado'
 
@@ -172,6 +177,7 @@ function propertyToRow(input: NewProperty) {
     electricity_rate: input.electricityRate ?? null,
     pets_policy: input.petsPolicy ?? null,
     description: input.description ?? null,
+    source: input.source ?? null,
   }
 }
 
@@ -426,14 +432,16 @@ export function useProperties() {
     }
 
     load()
+    const reload = debounce(load, REALTIME_DEBOUNCE_MS)
 
     const channel = supabase
       .channel('properties-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, reload.call)
       .subscribe()
 
     return () => {
       active = false
+      reload.cancel()
       supabase?.removeChannel(channel)
     }
   }, [])
@@ -470,14 +478,16 @@ export function useDemands() {
     }
 
     load()
+    const reload = debounce(load, REALTIME_DEBOUNCE_MS)
 
     const channel = supabase
       .channel('demands-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'demands' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'demands' }, reload.call)
       .subscribe()
 
     return () => {
       active = false
+      reload.cancel()
       supabase?.removeChannel(channel)
     }
   }, [])
@@ -519,18 +529,20 @@ export function useMyProperties(userId: string | null | undefined) {
     }
 
     load()
+    const reload = debounce(load, REALTIME_DEBOUNCE_MS)
 
     const channel = supabase
       .channel(`my-properties-${userId}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'properties', filter: `user_id=eq.${userId}` },
-        load,
+        reload.call,
       )
       .subscribe()
 
     return () => {
       active = false
+      reload.cancel()
       supabase?.removeChannel(channel)
     }
   }, [userId])
@@ -572,18 +584,20 @@ export function useMyDemands(userId: string | null | undefined) {
     }
 
     load()
+    const reload = debounce(load, REALTIME_DEBOUNCE_MS)
 
     const channel = supabase
       .channel(`my-demands-${userId}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'demands', filter: `user_id=eq.${userId}` },
-        load,
+        reload.call,
       )
       .subscribe()
 
     return () => {
       active = false
+      reload.cancel()
       supabase?.removeChannel(channel)
     }
   }, [userId])
@@ -625,15 +639,17 @@ export function usePendingReview() {
     }
 
     load()
+    const reload = debounce(load, REALTIME_DEBOUNCE_MS)
 
     const channel = supabase
       .channel('pending-review-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'demands' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, reload.call)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'demands' }, reload.call)
       .subscribe()
 
     return () => {
       active = false
+      reload.cancel()
       supabase?.removeChannel(channel)
     }
   }, [])
@@ -670,14 +686,16 @@ export function useHiddenProperties() {
     }
 
     load()
+    const reload = debounce(load, REALTIME_DEBOUNCE_MS)
 
     const channel = supabase
       .channel('hidden-properties-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'properties' }, reload.call)
       .subscribe()
 
     return () => {
       active = false
+      reload.cancel()
       supabase?.removeChannel(channel)
     }
   }, [])

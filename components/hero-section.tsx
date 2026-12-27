@@ -33,13 +33,13 @@ export function HeroSection() {
         <div className="mx-auto max-w-3xl text-center">
           <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1 text-xs font-medium text-muted-foreground shadow-sm">
             <BadgeCheck className="size-3.5 text-accent" />
-            Propiedades verificadas en Mexicali
+            Rentas publicadas en Mexicali
           </span>
           <h1 className="mt-5 text-balance font-display text-4xl font-extrabold leading-tight tracking-tight text-foreground sm:text-5xl">
-            Encuentra tu renta ideal en Mexicali sin estrés ni sorpresas.
+            Encuentra tu renta ideal en Mexicali en un solo lugar.
           </h1>
           <p className="mx-auto mt-4 max-w-xl text-pretty text-base leading-relaxed text-muted-foreground sm:text-lg">
-            Propiedades verificadas y trato directo. Dile adiós a los anuncios falsos.
+            Anuncios con su fecha original y contacto directo. Te decimos cuáles tienen dueño verificado.
           </p>
         </div>
 
@@ -106,13 +106,13 @@ export function HeroSection() {
 
         <div className="mx-auto mt-6 flex max-w-3xl flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">
-            <BadgeCheck className="size-4 text-accent" /> +240 dueños verificados
+            <BadgeCheck className="size-4 text-accent" /> Con fecha original de publicación
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <BadgeCheck className="size-4 text-accent" /> Sin comisiones ocultas
+            <BadgeCheck className="size-4 text-accent" /> Sin costo para quien busca
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <BadgeCheck className="size-4 text-accent" /> Contacto directo por WhatsApp
+            <BadgeCheck className="size-4 text-accent" /> Contacto directo con quien publica
           </span>
         </div>
       </div>

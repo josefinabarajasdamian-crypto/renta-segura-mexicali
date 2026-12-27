@@ -1,4 +1,4 @@
-import type { Landmark, Property } from '@/lib/store'
+import type { Demand, Landmark, Property } from '@/lib/store'
 
 export interface BudgetOption {
   label: string
@@ -163,5 +163,15 @@ export function filterProperties(
     if (bathrooms != null && p.bathrooms !== bathrooms) return false
     if (zoneKeyword && !matchesZone(p, zoneKeyword)) return false
     return matchesQuery(p, text) && matchesZone(p, filters.zone ?? null) && matchesBudget(p, filters.budget ?? null)
+  })
+}
+
+/** Solicitudes cuya zona coincide con la de alguna de las propiedades dadas. */
+export function demandsNearProperties(demands: Demand[], properties: Property[]): Demand[] {
+  // "Mexicali" es el valor de relleno cuando no se detectó zona: no indica cercanía.
+  const zones = properties.map((p) => normalize(p.zone).trim()).filter((z) => z && z !== 'mexicali')
+  return demands.filter((d) => {
+    const zone = normalize(d.zone).trim()
+    return zone !== '' && zone !== 'mexicali' && zones.some((z) => z.includes(zone) || zone.includes(z))
   })
 }

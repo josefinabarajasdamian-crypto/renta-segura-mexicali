@@ -6,20 +6,19 @@ import { WhatsAppIcon } from '@/components/whatsapp-icon'
 import { cn } from '@/lib/utils'
 
 export function WhatsAppCta({
-  phone,
+  href,
   message,
   label = 'Contactar por WhatsApp',
   className,
   showPreview = true,
 }: {
-  phone: string
+  href: string
   message: string
   label?: string
   className?: string
   showPreview?: boolean
 }) {
   const [open, setOpen] = useState(false)
-  const href = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`
 
   return (
     <div className="relative w-full">

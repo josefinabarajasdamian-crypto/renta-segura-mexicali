@@ -29,19 +29,19 @@ import {
 } from '@/lib/store'
 import { useAuth, signOut } from '@/lib/auth'
 import { isAdminEmail } from '@/lib/admin'
+import { demandsNearProperties } from '@/lib/search-filters'
 import { Toast, useToast } from '@/components/ui/toast'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { DashboardSidebar, ownerNav, tenantNav } from '@/components/dashboard/dashboard-sidebar'
 import { StatCards } from '@/components/dashboard/stat-cards'
 import { PropertyManageRow } from '@/components/dashboard/property-manage-row'
-import { ProspectCard } from '@/components/dashboard/prospect-card'
 import { DemandCard } from '@/components/demand-card'
 import { VerificationTool } from '@/components/dashboard/verification-tool'
 import { ContractTemplates } from '@/components/dashboard/contract-templates'
 
 const roleLabels: Record<string, string> = {
-  propietario: 'Dueño Verificado',
-  agente: 'Agente Verificado',
+  propietario: 'Propietario',
+  agente: 'Agente Inmobiliario',
   inquilino: 'Inquilino',
 }
 
@@ -62,6 +62,7 @@ export default function DashboardPage() {
     isTenant ? user?.id : undefined,
   )
   const { demands: wallDemands } = useDemands()
+  const prospects = demandsNearProperties(wallDemands, properties).slice(0, 4)
   const { properties: pendingProperties, demands: pendingDemands } = usePendingReview()
   const pendingCount = pendingProperties.length + pendingDemands.length
   const toast = useToast()
@@ -246,14 +247,14 @@ export default function DashboardPage() {
               <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
                 <p className="text-sm text-muted-foreground">
                   Desde aquí puedes ver tus solicitudes publicadas en el Muro de Demandas y
-                  explorar el directorio de propiedades verificadas.
+                  explorar el directorio de rentas.
                 </p>
                 <Button
                   className="mt-4 gap-1.5"
                   nativeButton={false}
                   render={<Link href="/#directorio" />}
                 >
-                  Ver Directorio Verificado
+                  Ver el directorio
                 </Button>
               </div>
             </section>
@@ -302,7 +303,7 @@ export default function DashboardPage() {
           <main className="mx-auto max-w-5xl space-y-8 px-4 py-6 sm:px-6">
             {/* Stats */}
             <section id="resumen" className="scroll-mt-24">
-              <StatCards propertiesCount={properties.length} />
+              <StatCards properties={properties} />
             </section>
 
             {/* My properties */}
@@ -358,17 +359,19 @@ export default function DashboardPage() {
                 </h2>
               </div>
               <p className="mb-3 text-sm text-muted-foreground">
-                Personas buscando renta que coinciden con tus propiedades hoy en Mexicali.
+                Solicitudes del Muro que buscan en la zona de alguna de tus propiedades.
               </p>
-              <div className="grid gap-3 md:grid-cols-2">
-                {wallDemands.slice(0, 2).map((demand, i) => (
-                  <ProspectCard
-                    key={demand.id}
-                    demand={demand}
-                    match={i === 0 ? '95% match' : '88% match'}
-                  />
-                ))}
-              </div>
+              {prospects.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-border bg-card p-8 text-center text-sm text-muted-foreground">
+                  Por ahora ninguna solicitud coincide con la zona de tus propiedades.
+                </div>
+              ) : (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {prospects.map((demand) => (
+                    <DemandCard key={demand.id} demand={demand} />
+                  ))}
+                </div>
+              )}
             </section>
 
             {/* Verification */}

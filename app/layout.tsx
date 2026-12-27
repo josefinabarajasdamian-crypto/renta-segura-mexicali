@@ -16,9 +16,9 @@ const inter = Inter({
 })
 
 export const metadata: Metadata = {
-  title: 'Renta Segura Mexicali | Rentas verificadas sin sorpresas',
+  title: 'Renta Segura Mexicali | Casas y departamentos en renta',
   description:
-    'Encuentra tu renta ideal en Mexicali sin estrés ni sorpresas. Propiedades verificadas, trato directo y sin anuncios falsos.',
+    'Casas y departamentos en renta en Mexicali, con fecha de publicación, filtros por zona y presupuesto y contacto directo con quien publica.',
   generator: 'v0.app',
 }
 

@@ -1,6 +1,6 @@
-import { Wallet, MapPin, Users, UserRound, Send } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { Wallet, MapPin, Users, UserRound, ExternalLink } from 'lucide-react'
 import type { Demand } from '@/lib/store'
+import { budgetLabel, facebookPostUrl } from '@/lib/listing-trust'
 import { formatPublished } from '@/lib/dates'
 
 function initials(name: string) {
@@ -12,7 +12,10 @@ function initials(name: string) {
     .toUpperCase()
 }
 
-export function DemandCard({ demand, isAgent }: { demand: Demand; isAgent?: boolean }) {
+export function DemandCard({ demand }: { demand: Demand }) {
+  const budget = budgetLabel(demand.budget)
+  const facebookUrl = facebookPostUrl(demand.sourceUrl)
+
   return (
     <article className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-sm transition-all duration-300 hover:border-primary/30 hover:shadow-md">
       <div className="flex items-center gap-3">
@@ -28,25 +31,35 @@ export function DemandCard({ demand, isAgent }: { demand: Demand; isAgent?: bool
       <p className="text-pretty text-sm leading-relaxed text-foreground/90">{demand.message}</p>
 
       <div className="flex flex-wrap gap-1.5">
+        {budget && (
         <span className="inline-flex items-center gap-1 rounded-full bg-accent/10 px-2.5 py-0.5 text-[0.7rem] font-medium text-accent">
           <Wallet className="size-3" />
-          Presupuesto: {demand.budget}
+          Presupuesto: {budget}
         </span>
+        )}
         <span className="inline-flex items-center gap-1 rounded-full bg-primary/5 px-2.5 py-0.5 text-[0.7rem] font-medium text-primary">
           <MapPin className="size-3" />
           Zona: {demand.zone}
         </span>
+        {/* En los importados el número de inquilinos no se conoce (se guarda "1" por defecto). */}
+        {!demand.source && (
         <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-0.5 text-[0.7rem] font-medium text-muted-foreground">
           <Users className="size-3" />
           Inquilinos: {demand.tenants}
         </span>
+        )}
       </div>
 
-      {isAgent && (
-        <Button variant="outline" size="sm" className="mt-1 w-fit gap-1.5">
-          <Send className="size-3.5" />
-          Postular mi propiedad
-        </Button>
+      {facebookUrl && (
+        <a
+          href={facebookUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-1 inline-flex w-fit items-center gap-1.5 text-xs font-semibold text-primary hover:underline"
+        >
+          <ExternalLink className="size-3.5" />
+          Responder en Facebook
+        </a>
       )}
     </article>
   )
