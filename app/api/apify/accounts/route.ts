@@ -4,6 +4,7 @@ import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { createAccountStore } from '@/lib/apify-sync/accounts'
 import { createAccountService, toControlError } from '@/lib/apify-sync/account-service'
+import { loadUsdPerPost } from '@/lib/apify-sync/adapters'
 
 // Administración de cuentas de Apify (solo operador). Las credenciales entran
 // por aquí y nunca vuelven a salir: ni en respuestas ni en registros.
@@ -14,17 +15,18 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 function service(req: Request) {
   if (!supabaseAdmin) return null
-  const store = createAccountStore(supabaseAdmin)
+  const admin = supabaseAdmin
+  const store = createAccountStore(admin)
   // El webhook debe apuntar al dominio estable, no al de un despliegue.
   const production = process.env.VERCEL_PROJECT_PRODUCTION_URL
   const baseUrl = production ? `https://${production}` : new URL(req.url).origin
-  return { store, accounts: createAccountService({ store, env: process.env, baseUrl, newSecret: () => randomBytes(32).toString('hex') }) }
+  return { store, usdPerPost: () => loadUsdPerPost(admin), accounts: createAccountService({ store, env: process.env, baseUrl, newSecret: () => randomBytes(32).toString('hex') }) }
 }
 
 function failure(err: unknown) {
   const e = toControlError(err)
   if (e !== err) console.error('[apify-cuentas]', err instanceof Error ? err.message : err)
-  return NextResponse.json({ error: e.message }, { status: e.status })
+  return NextResponse.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, { status: e.status })
 }
 
 export async function GET(req: Request) {
@@ -60,14 +62,14 @@ export async function POST(req: Request) {
   if (!body || (action !== 'create' && !id)) return NextResponse.json({ error: 'Solicitud no válida' }, { status: 400 })
 
   try {
-    let result: { message: string; ok?: boolean }
+    let result: { message: string; ok?: boolean; id?: string; nextRunAt?: string | null }
     switch (action) {
       case 'create': {
-        const { problems } = await s.accounts.create(body, auth.email)
+        const { id: created, problems } = await s.accounts.create(body, auth.email)
         result =
           problems.length === 0
-            ? { message: 'Cuenta registrada y lista. No está activa ni ha gastado nada.' }
-            : { ok: false, message: `La cuenta se guardó, pero falta completar su preparación: ${problems.join(' ')}` }
+            ? { id: created, message: 'Cuenta registrada y lista. Aún no gasta nada: pulsa "Activar cuenta y continuar" para usarla.' }
+            : { id: created, ok: false, message: `La cuenta se guardó, pero falta completar su preparación: ${problems.join(' ')} Al activarla se vuelve a intentar.` }
         break
       }
       case 'update':
@@ -82,6 +84,9 @@ export async function POST(req: Request) {
       }
       case 'activate':
         result = await s.accounts.activate(id as string)
+        break
+      case 'activate_resume':
+        result = await s.accounts.activateAndResume(id as string, { usdPerPost: await s.usdPerPost(), confirm: body.confirm === true })
         break
       case 'pause':
         result = await s.accounts.pause(id as string)

@@ -15,11 +15,14 @@ export class ControlError extends Error {
   readonly status: number
   /** Código HTTP que devolvió Apify, si el error viene de ahí. */
   readonly apifyStatus?: number
-  constructor(message: string, status = 409, apifyStatus?: number) {
+  /** Código para el panel (p. ej. budget_warning: se puede confirmar y repetir). */
+  readonly code?: string
+  constructor(message: string, status = 409, apifyStatus?: number, code?: string) {
     super(message)
     this.name = 'ControlError'
     this.status = status
     this.apifyStatus = apifyStatus
+    this.code = code
   }
 }
 
@@ -150,6 +153,14 @@ export interface BudgetState {
 }
 
 const NEAR = 0.8
+
+/** Tope de una cuenta nueva si ninguna otra define uno (USD por ciclo). */
+export const DEFAULT_BUDGET_USD = 4
+
+/** Presupuesto propuesto para una cuenta nueva: el de la activa o, si no tiene, el de la original. */
+export function defaultBudgetUsd(accounts: ReadonlyArray<{ isActive: boolean; isOriginal: boolean; budgetUsd: number | null }>): number {
+  return accounts.find((a) => a.isActive)?.budgetUsd ?? accounts.find((a) => a.isOriginal)?.budgetUsd ?? DEFAULT_BUDGET_USD
+}
 
 export function evaluateBudget(limits: Limits, usage: MonthlyUsage | null): BudgetState {
   const { budgetUsd, autoPause } = limits
@@ -429,6 +440,20 @@ export function createApifyControl(
 export async function checkBudget(limits: Limits, control: Pick<ApifyControl, 'monthlyUsage'>): Promise<BudgetState> {
   if (limits.budgetUsd === null) return evaluateBudget(limits, null)
   return evaluateBudget(limits, await control.monthlyUsage().catch(() => null))
+}
+
+/**
+ * Antes de encender el Schedule: bloquea si ya se llegó al tope y pide
+ * confirmación (code budget_warning) si lo que queda puede no alcanzar.
+ */
+export async function assertCanResume(limits: Limits, control: ApifyControl, usdPerPost: number, confirmed: boolean): Promise<void> {
+  const budget = evaluateBudget(limits, await control.monthlyUsage().catch(() => null))
+  const blocked = launchBlockReason(limits, budget)
+  if (blocked) throw new ControlError(blocked)
+  if (confirmed) return
+  const [volume, schedules] = await Promise.all([control.taskVolume(), control.listTaskSchedules()])
+  const warning = budgetWarning({ mode: 'schedule', volume, usdPerPost, budget, intervalMinutes: intervalMinutesFromCron(schedules[0]?.cron) })
+  if (warning) throw new ControlError(warning, 409, undefined, 'budget_warning')
 }
 
 /**

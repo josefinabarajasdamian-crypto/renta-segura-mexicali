@@ -1,7 +1,7 @@
 // Operaciones del panel sobre las cuentas de Apify. Sin Next ni Supabase
 // directos: recibe el almacén y el fetch, para probarlo de punta a punta.
 import { AccountStoreError, accountLimits, resolveAccount, type AccountRow, type AccountStore, type ApifyAccount, type Env } from './accounts.ts'
-import { ControlError, createApifyCall, createApifyControl, evaluateBudget, launchBlockReason, remainingUsd, type FetchLike, type MonthlyUsage } from './control.ts'
+import { assertCanResume, ControlError, createApifyCall, createApifyControl, defaultBudgetUsd, evaluateBudget, launchBlockReason, remainingUsd, type FetchLike, type MonthlyUsage } from './control.ts'
 import { createPausedSchedule, ensureTask, ensureWebhook, originalWebhookProblem, readIdentity, readTaskTemplate, webhookProblem, webhookUrl } from './provision.ts'
 
 export interface ServiceDeps {
@@ -175,6 +175,34 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     }
   }
 
+  /** Presupuesto predeterminado, sin pasar del máximo que permite el plan de esa cuenta. */
+  async function proposedBudget(rows: AccountRow[], token: string): Promise<number> {
+    const base = defaultBudgetUsd(rows.map((r) => ({ isActive: r.is_active, isOriginal: r.is_original, budgetUsd: accountLimits(r, env).budgetUsd })))
+    const usage = await createApifyControl(token, '', { fetchImpl, timeoutMs: 20_000 }).monthlyUsage().catch(() => null)
+    return usage?.limitUsd ? Math.min(base, usage.limitUsd) : base
+  }
+
+  /** Pausa la cuenta activa y cambia a `row`, ya comprobada. Devuelve un aviso, o ''. */
+  async function switchTo(row: AccountRow, rows: AccountRow[]): Promise<string> {
+    const previous = rows.find((r) => r.is_active)
+    let note = ''
+    if (previous) {
+      const from = await resolve(previous)
+      try {
+        if (!from.token || !from.taskId) throw new ControlError('sin credenciales', 502, 401)
+        await controlFor(from).setEnabled(false)
+      } catch (err) {
+        if (badToken(err)) {
+          note = ` No se pudo pausar "${previous.label}" porque su token ya no sirve: revisa en Apify que su Schedule esté apagado.`
+        } else if (!(err instanceof ControlError && err.status === 404 && err.apifyStatus === undefined)) {
+          throw new ControlError(`No se cambió de cuenta: no se pudo pausar "${previous.label}" (${reason(err)}).`, 502)
+        }
+      }
+    }
+    await store.activate(row.id)
+    return note
+  }
+
   return {
     check,
     prepare,
@@ -182,7 +210,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     async create(input: Record<string, unknown>, email: string): Promise<{ id: string; problems: string[] }> {
       const label = parseLabel(input.label)
       const token = parseToken(input.token)
-      const budgetUsd = parseBudget(input.budgetUsd ?? null)
+      // Sin indicarlo se usa el presupuesto predeterminado; null = sin tope.
+      const chosenBudget = input.budgetUsd === undefined ? undefined : parseBudget(input.budgetUsd)
       const taskId = parseTaskId(input.taskId)
       if (input.authorized !== true) {
         throw new ControlError('Confirma que Apify autorizó esta cuenta adicional.', 400)
@@ -190,7 +219,9 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       const identity = await readIdentity(call(token)).catch((err) => {
         throw new ControlError(explain(err), 400)
       })
-      await assertNewUser(await store.list(), identity.id)
+      const rows = await store.list()
+      await assertNewUser(rows, identity.id)
+      const budgetUsd = chosenBudget === undefined ? await proposedBudget(rows, token) : chosenBudget
       const id = await store.create({
         label,
         token,
@@ -199,7 +230,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         userId: identity.id,
         username: identity.username,
         budgetUsd,
-        autoPause: input.autoPause === true,
+        autoPause: input.autoPause !== false,
         authorizedBy: email,
         authorizationRef: typeof input.authorizationRef === 'string' ? input.authorizationRef.slice(0, 200) : '',
       })
@@ -257,25 +288,33 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       if (row.is_active) return { message: `"${row.label}" ya es la cuenta activa.` }
       const { ok, problems } = await check(id)
       if (!ok) throw new ControlError(`No se cambió de cuenta. ${problems.join(' ')}`)
-      const previous = rows.find((r) => r.is_active)
-      let note = ''
-      if (previous) {
-        const from = await resolve(previous)
-        try {
-          if (!from.token || !from.taskId) throw new ControlError('sin credenciales', 502, 401)
-          await controlFor(from).setEnabled(false)
-        } catch (err) {
-          if (badToken(err)) {
-            note = ` No se pudo pausar "${previous.label}" porque su token ya no sirve: revisa en Apify que su Schedule esté apagado.`
-          } else if (!(err instanceof ControlError && err.status === 404 && err.apifyStatus === undefined)) {
-            throw new ControlError(`No se cambió de cuenta: no se pudo pausar "${previous.label}" (${reason(err)}).`, 502)
-          }
-        }
-      }
-      await store.activate(id)
+      const note = await switchTo(row, rows)
       const schedules = await controlFor(await resolve(row)).listTaskSchedules().catch(() => [])
       const state = schedules.some((s) => s.enabled) ? 'Su extracción programada está ACTIVA.' : 'Su extracción está en pausa: reactívala cuando quieras.'
       return { message: `Cuenta activa: "${row.label}". ${state}${note}` }
+    },
+
+    /**
+     * "Activar cuenta y continuar": comprueba la cuenta, completa lo que le
+     * falte, revisa el presupuesto, pausa la anterior, cambia y reactiva. Todo
+     * lo que puede fallar va antes del cambio; si lo último que falla es
+     * reactivar, ninguna cuenta queda gastando.
+     */
+    async activateAndResume(id: string, o: { usdPerPost: number; confirm: boolean }): Promise<{ ok: boolean; message: string; nextRunAt: string | null }> {
+      let state = await check(id)
+      if (!state.ok && !(await find(id)).row.is_original) state = await prepare(id)
+      if (!state.ok) throw new ControlError(`No se activó la cuenta. ${state.problems.join(' ')}`)
+      const { row, rows } = await find(id)
+      const control = controlFor(await resolve(row), 30_000)
+      await assertCanResume(accountLimits(row, env), control, o.usdPerPost, o.confirm)
+      const note = row.is_active ? '' : await switchTo(row, rows)
+      try {
+        await control.setEnabled(true)
+      } catch (err) {
+        return { ok: false, nextRunAt: null, message: `"${row.label}" es la cuenta activa, pero su extracción sigue en pausa: ${reason(err)}. Vuelve a intentarlo.${note}` }
+      }
+      const schedules = await control.listTaskSchedules().catch(() => [])
+      return { ok: true, nextRunAt: schedules.find((s) => s.enabled)?.nextRunAt ?? null, message: `Extracción activa con "${row.label}".${note}` }
     },
 
     /** Pausa la extracción de cualquier cuenta (p. ej. una inactiva que quedó encendida). */

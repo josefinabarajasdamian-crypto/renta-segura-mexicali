@@ -2,20 +2,10 @@ import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { createAccountStore, loadAccount } from '@/lib/apify-sync/accounts'
-import { loadUsdPerPost, resolveApifyTaskId } from '@/lib/apify-sync/adapters'
-import {
-  budgetWarning,
-  ControlError,
-  createApifyControl,
-  evaluateBudget,
-  FALLBACK_USD_PER_POST,
-  intervalMinutesFromCron,
-  isIntervalHours,
-  isResultsLimit,
-  launchBlockReason,
-} from '@/lib/apify-sync/control'
+import { resolveApifyTaskId } from '@/lib/apify-sync/adapters'
+import { ControlError, createApifyControl, isIntervalHours, isResultsLimit } from '@/lib/apify-sync/control'
 
-// Pausa, reactivación, frecuencia y volumen del Schedule de Apify (solo operador).
+// Pausa, frecuencia y volumen del Schedule de Apify (solo operador).
 // Modifica recursos reales de la cuenta activa, por eso solo responde a una
 // acción explícita del panel. Nunca crea ni elimina nada.
 export const maxDuration = 30
@@ -29,9 +19,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'El control de Apify está deshabilitado en las vistas previas.' }, { status: 409 })
   }
 
-  const body = (await req.json().catch(() => null)) as { action?: unknown; hours?: unknown; limit?: unknown; confirm?: unknown } | null
+  const body = (await req.json().catch(() => null)) as { action?: unknown; hours?: unknown; limit?: unknown } | null
   const action = body?.action
-  if (action !== 'pause' && action !== 'resume' && action !== 'set_interval' && action !== 'set_limit') {
+  if (action !== 'pause' && action !== 'set_interval' && action !== 'set_limit') {
     return NextResponse.json({ error: 'Acción no válida' }, { status: 400 })
   }
 
@@ -69,26 +59,12 @@ export async function POST(req: Request) {
       })
     }
 
-    if (action === 'resume') {
-      const budget = evaluateBudget(account.limits, await control.monthlyUsage().catch(() => null))
-      const blocked = launchBlockReason(account.limits, budget)
-      if (blocked) return NextResponse.json({ error: blocked }, { status: 409 })
-      if (body?.confirm !== true) {
-        const [volume, schedules, usdPerPost] = await Promise.all([
-          control.taskVolume(),
-          control.listTaskSchedules(),
-          supabaseAdmin ? loadUsdPerPost(supabaseAdmin) : FALLBACK_USD_PER_POST,
-        ])
-        const warning = budgetWarning({ mode: 'schedule', volume, usdPerPost, budget, intervalMinutes: intervalMinutesFromCron(schedules[0]?.cron) })
-        if (warning) return NextResponse.json({ error: warning, code: 'budget_warning' }, { status: 409 })
-      }
-    }
-    const result = await control.setEnabled(action === 'resume')
+    // Reactivar pasa por /api/apify/accounts (activate_resume), con sus comprobaciones.
+    const result = await control.setEnabled(false)
     console.info('[apify-control]', { action, account: account.label, ...result })
-    const done = action === 'resume' ? 'Extracción programada reactivada.' : 'Extracción programada en pausa.'
     return NextResponse.json({
       success: true,
-      message: result.changed.length > 0 ? done : 'Sin cambios: ya estaba en ese estado.',
+      message: result.changed.length > 0 ? 'Extracción programada en pausa.' : 'Sin cambios: ya estaba en pausa.',
       ...result,
     })
   } catch (error) {

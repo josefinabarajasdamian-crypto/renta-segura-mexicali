@@ -8,7 +8,7 @@ import { ApiError, apiFetchJson, describeFailure } from '@/lib/client-fetch'
 import type { SchemaReport } from '@/lib/apify-sync/schema-check'
 import { cn } from '@/lib/utils'
 import { gapWarningMs, isGapGroup } from '@/lib/sync-gap'
-import { ApifyAccounts } from '@/components/dashboard/apify-accounts'
+import { ApifyAccounts, type AccountsResponse } from '@/components/dashboard/apify-accounts'
 import { ExtractionControls, type ExtractionControlState } from '@/components/dashboard/extraction-controls'
 
 interface DiagLine {
@@ -229,7 +229,9 @@ export function SyncMonitor() {
   const [loading, setLoading] = useState(false)
   const [diag, setDiag] = useState<DiagLine[] | null>(null)
   const [diagRunning, setDiagRunning] = useState(false)
-  const [accounts, setAccounts] = useState<Array<{ id: string; label: string }>>([])
+  const [accountsData, setAccountsData] = useState<AccountsResponse | null>(null)
+  const [accountsError, setAccountsError] = useState<string | null>(null)
+  const accounts = accountsData?.accounts ?? []
   const [runsAccount, setRunsAccount] = useState('')
 
   const load = useCallback(async () => {
@@ -248,6 +250,23 @@ export function SyncMonitor() {
   useEffect(() => {
     if (open) void load()
   }, [open, load])
+
+  const loadAccounts = useCallback(async () => {
+    try {
+      setAccountsData(await apiFetchJson<AccountsResponse>('/api/apify/accounts', { timeoutMs: 30_000 }))
+      setAccountsError(null)
+    } catch (err) {
+      setAccountsError(err instanceof ApiError ? err.message : 'No se pudieron cargar las cuentas')
+    }
+  }, [])
+
+  useEffect(() => {
+    if (open) void loadAccounts()
+  }, [open, loadAccounts])
+
+  const refresh = useCallback(async () => {
+    await Promise.all([load(), loadAccounts()])
+  }, [load, loadAccounts])
 
   const now = Date.now()
   const gapThreshold = gapWarningMs(data?.runs ?? [], data?.schedule?.enabled ? data.schedule.intervalMinutes : null)
@@ -297,7 +316,7 @@ export function SyncMonitor() {
                 {diagRunning ? <Loader2 className="size-3.5 animate-spin" /> : null}
                 Diagnóstico de conexión
               </Button>
-              <Button variant="outline" size="sm" className="gap-1.5" onClick={load} disabled={loading}>
+              <Button variant="outline" size="sm" className="gap-1.5" onClick={refresh} disabled={loading}>
                 {loading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
                 Actualizar
               </Button>
@@ -331,13 +350,13 @@ export function SyncMonitor() {
                 ))}
               </div>
 
+              <ApifyAccounts data={accountsData} error={accountsError} onChanged={refresh} />
+
               <ExtractionControls
                 schedule={data.schedule}
                 control={data.control}
-                onChanged={load}
+                onChanged={refresh}
               />
-
-              <ApifyAccounts onChanged={load} onAccounts={setAccounts} />
 
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat label="Última exitosa" value={formatDate(data.lastSuccessAt)} />
@@ -495,7 +514,7 @@ export function SyncMonitor() {
                             {formatDate(r.started_at)}
                           </td>
                           <td className="py-1.5 pr-3">
-                            {r.account_id ? (accounts.find((a) => a.id === r.account_id)?.label ?? 'Eliminada') : '—'}
+                            {r.account_id ? (accounts.find((a) => a.id === r.account_id)?.label ?? (accountsData ? 'Eliminada' : '…')) : '—'}
                           </td>
                           <td className="py-1.5 pr-3 tabular-nums">{r.cost_usd == null ? '—' : `$${Number(r.cost_usd).toFixed(3)}`}</td>
                           <td className="py-1.5 pr-3">{KIND_LABEL[r.run_kind] ?? r.run_kind}</td>

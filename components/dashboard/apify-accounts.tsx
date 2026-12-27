@@ -1,10 +1,11 @@
 'use client'
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { CircleCheck, Loader2, Pause, Pencil, PlugZap, Plus, Trash2, TriangleAlert, Wrench } from 'lucide-react'
+import { useState, type FormEvent } from 'react'
+import { CircleCheck, Loader2, Pause, Pencil, Play, PlugZap, Plus, Trash2, TriangleAlert, Wrench } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ApiError, apiFetchJson } from '@/lib/client-fetch'
+import { ApiError, postWithBudgetConfirm } from '@/lib/client-fetch'
 import type { AccountView } from '@/lib/apify-sync/account-service'
+import { defaultBudgetUsd } from '@/lib/apify-sync/control'
 import { cn } from '@/lib/utils'
 
 interface HistoryRow {
@@ -18,7 +19,7 @@ interface HistoryRow {
   runs_without_cost: number
 }
 
-interface AccountsResponse {
+export interface AccountsResponse {
   accounts: AccountView[]
   history: HistoryRow[]
   writable: boolean
@@ -30,8 +31,7 @@ const inputClass =
 
 const usd = (n: number | null | undefined) => (n === null || n === undefined ? '—' : `$${n.toFixed(2)}`)
 // Solo la fecha, sin moverla de día por la zona horaria.
-const monthLabel = (iso: string) =>
-  new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString('es-MX', { month: 'short', year: 'numeric', timeZone: 'UTC' })
+const monthLabel = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString('es-MX', { month: 'short', year: 'numeric', timeZone: 'UTC' })
 const day = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString('es-MX') : '—')
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
@@ -44,33 +44,105 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   )
 }
 
-/** Alta (sin `account`) o edición de una cuenta. El token nunca se muestra. */
-function AccountForm({
-  account,
-  busy,
-  onSubmit,
-  onCancel,
-}: {
-  account?: AccountView
+function TokenInput({ value, onChange, required }: { value: string; onChange: (v: string) => void; required: boolean }) {
+  return (
+    <input
+      required={required}
+      type="password"
+      name="apify-token"
+      autoComplete="new-password"
+      spellCheck={false}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder="apify_api_…"
+      className={inputClass}
+    />
+  )
+}
+
+function BudgetInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return <input type="number" min="0.01" step="0.01" inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value)} className={inputClass} />
+}
+
+interface FormProps {
   busy: boolean
   onSubmit: (body: Record<string, unknown>) => void
   onCancel: () => void
-}) {
-  const [label, setLabel] = useState(account?.label ?? '')
+}
+
+/** Alta: nombre, token y autorización. Lo demás lo resuelve el servidor. */
+function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps & { defaultBudget: number }) {
+  const [label, setLabel] = useState('')
   const [token, setToken] = useState('')
-  const [taskId, setTaskId] = useState('')
-  const [budget, setBudget] = useState(account ? (account.budgetUsd?.toString() ?? '') : '4')
-  const [autoPause, setAutoPause] = useState(account?.autoPause ?? true)
   const [authorized, setAuthorized] = useState(false)
-  const [authorizationRef, setAuthorizationRef] = useState('')
+  /** null = usar el predeterminado. */
+  const [budget, setBudget] = useState<string | null>(null)
+
+  function submit(e: FormEvent) {
+    e.preventDefault()
+    const budgetUsd = budget === null ? {} : { budgetUsd: budget.trim() === '' ? null : Number(budget) }
+    onSubmit({ action: 'create', label, token, authorized, ...budgetUsd })
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-3 rounded-xl border border-primary/30 bg-primary/5 p-3" autoComplete="off">
+      <p className="text-sm font-semibold text-foreground">Agregar cuenta de Apify</p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Nombre de la cuenta">
+          <input required maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Ej. Cuenta del negocio" className={inputClass} />
+        </Field>
+        <Field label="Token de Apify" hint="En Apify: Settings → API & Integrations. Se guarda cifrado y no se vuelve a mostrar.">
+          <TokenInput required value={token} onChange={setToken} />
+        </Field>
+      </div>
+      <div className="space-y-2 rounded-lg bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200">
+        <label className="flex items-start gap-2 font-medium">
+          <input required type="checkbox" checked={authorized} onChange={(e) => setAuthorized(e.target.checked)} className="mt-0.5 size-4 shrink-0" />
+          Confirmo que Apify autorizó el uso de esta cuenta adicional.
+        </label>
+        <p>
+          Sin autorización, sus{' '}
+          <a href={TERMS_URL} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
+            términos (4.3)
+          </a>{' '}
+          no permiten varias cuentas y podrían suspenderlas. Se registra tu correo y la fecha.
+        </p>
+      </div>
+      {budget === null ? (
+        <p className="text-muted-foreground">
+          Presupuesto: hasta {usd(defaultBudget)} por ciclo, con corte automático.{' '}
+          <button type="button" className="font-semibold text-primary underline" onClick={() => setBudget(String(defaultBudget))}>
+            Cambiar
+          </button>
+        </p>
+      ) : (
+        <Field label="Presupuesto por ciclo (USD)" hint="Vacío = sin tope.">
+          <BudgetInput value={budget} onChange={setBudget} />
+        </Field>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="sm" disabled={busy || !authorized}>
+          {busy && <Loader2 className="size-3.5 animate-spin" />}
+          {busy ? 'Validando y preparando…' : 'Validar y registrar'}
+        </Button>
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onCancel}>
+          Cancelar
+        </Button>
+      </div>
+    </form>
+  )
+}
+
+/** Edición. El token nunca se muestra. */
+function EditAccountForm({ account, busy, onSubmit, onCancel }: FormProps & { account: AccountView }) {
+  const [label, setLabel] = useState(account.label)
+  const [token, setToken] = useState('')
+  const [budget, setBudget] = useState(account.budgetUsd?.toString() ?? '')
+  const [autoPause, setAutoPause] = useState(account.autoPause)
 
   function submit(e: FormEvent) {
     e.preventDefault()
     const limits = { budgetUsd: budget.trim() === '' ? null : Number(budget), autoPause }
-    if (!account) {
-      onSubmit({ action: 'create', label, token, taskId, authorized, authorizationRef, ...limits })
-      return
-    }
     // Solo se envía lo que cambió: así los límites de Vercel no pasan al panel sin querer.
     const limitsChanged = limits.budgetUsd !== account.budgetUsd || autoPause !== account.autoPause
     onSubmit({ action: 'update', id: account.id, label, ...(token ? { token } : {}), ...(limitsChanged ? limits : {}) })
@@ -78,67 +150,26 @@ function AccountForm({
 
   return (
     <form onSubmit={submit} className="space-y-3 rounded-xl border border-primary/30 bg-primary/5 p-3" autoComplete="off">
-      <p className="text-sm font-semibold text-foreground">{account ? `Editar "${account.label}"` : 'Agregar cuenta de Apify'}</p>
+      <p className="text-sm font-semibold text-foreground">Editar &quot;{account.label}&quot;</p>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Nombre">
-          <input required maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Ej. Cuenta del negocio" className={inputClass} />
+          <input required maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} className={inputClass} />
         </Field>
-        <Field
-          label={account ? 'Token nuevo (opcional)' : 'Token de API'}
-          hint={account ? 'Déjalo vacío para conservar el actual.' : 'En Apify: Settings → API & Integrations. Se guarda cifrado y no se vuelve a mostrar.'}
-        >
-          <input
-            required={!account}
-            type="password"
-            name="apify-token"
-            autoComplete="new-password"
-            spellCheck={false}
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="apify_api_…"
-            className={inputClass}
-          />
+        <Field label="Token nuevo (opcional)" hint="Déjalo vacío para conservar el actual.">
+          <TokenInput required={false} value={token} onChange={setToken} />
         </Field>
-        <Field label="Tope de consumo por ciclo (USD)" hint="Vacío = sin tope.">
-          <input type="number" min="0.01" step="0.01" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} className={inputClass} />
+        <Field label="Presupuesto por ciclo (USD)" hint="Vacío = sin tope.">
+          <BudgetInput value={budget} onChange={setBudget} />
         </Field>
-        {!account && (
-          <Field label="ID de la Task (opcional)" hint="Vacío: se crea una copiando los grupos y límites de la cuenta activa.">
-            <input value={taskId} onChange={(e) => setTaskId(e.target.value)} className={inputClass} />
-          </Field>
-        )}
       </div>
       <label className="flex items-center gap-2 text-xs text-foreground">
         <input type="checkbox" checked={autoPause} onChange={(e) => setAutoPause(e.target.checked)} className="size-4" />
         Pausar la extracción automáticamente al llegar al tope
       </label>
-      {!account && (
-        <div className="space-y-2 rounded-lg bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200">
-          <p>
-            Los{' '}
-            <a href={TERMS_URL} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
-              términos de Apify
-            </a>{' '}
-            (4.3) no permiten que una persona use varias cuentas sin su autorización. Si no la tienes, podrían suspender todas.
-          </p>
-          <label className="flex items-start gap-2 font-medium">
-            <input required type="checkbox" checked={authorized} onChange={(e) => setAuthorized(e.target.checked)} className="mt-0.5 size-4 shrink-0" />
-            Confirmo que Apify autorizó el uso de esta cuenta adicional. Quedará registrado con mi correo y la fecha.
-          </label>
-          <input
-            maxLength={200}
-            value={authorizationRef}
-            onChange={(e) => setAuthorizationRef(e.target.value)}
-            placeholder="Referencia: número de ticket o fecha del correo (opcional)"
-            aria-label="Referencia de la autorización"
-            className={inputClass}
-          />
-        </div>
-      )}
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={busy || (!account && !authorized)}>
+        <Button type="submit" size="sm" disabled={busy}>
           {busy && <Loader2 className="size-3.5 animate-spin" />}
-          {account ? 'Guardar cambios' : 'Validar y registrar'}
+          Guardar cambios
         </Button>
         <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onCancel}>
           Cancelar
@@ -180,85 +211,87 @@ function UsageBar({ account }: { account: AccountView }) {
 }
 
 export function ApifyAccounts({
+  data,
+  error,
   onChanged,
-  onAccounts,
 }: {
+  data: AccountsResponse | null
+  error: string | null
+  /** Recarga cuentas y estado. */
   onChanged: () => Promise<void>
-  /** Para nombrar las cuentas en el resto del panel. */
-  onAccounts: (accounts: AccountView[]) => void
 }) {
-  const [data, setData] = useState<AccountsResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [form, setForm] = useState<{ mode: 'create' } | { mode: 'edit'; id: string } | null>(null)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
-
-  const load = useCallback(async () => {
-    try {
-      const next = await apiFetchJson<AccountsResponse>('/api/apify/accounts', { timeoutMs: 30_000 })
-      setData(next)
-      onAccounts(next.accounts)
-      setError(null)
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudieron cargar las cuentas')
-    }
-  }, [onAccounts])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  /** Cuenta elegida en el selector; sin elegir, la activa. */
+  const [chosen, setChosen] = useState<string | null>(null)
 
   async function send(key: string, body: Record<string, unknown>, question?: string) {
     if (question && !window.confirm(question)) return
     setBusy(key)
     setNotice(null)
     try {
-      const res = await apiFetchJson<{ ok?: boolean; message: string }>('/api/apify/accounts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        timeoutMs: 60_000,
-      })
-      setNotice({ ok: res.ok !== false, text: res.message })
+      const res = await postWithBudgetConfirm<{ ok?: boolean; message: string; id?: string; nextRunAt?: string | null }>(
+        '/api/apify/accounts',
+        body,
+        (w) => window.confirm(w),
+        60_000,
+      )
+      if (!res) {
+        setNotice({ ok: true, text: 'Sin cambios.' })
+        return
+      }
+      const next = res.nextRunAt ? ` Próxima corrida: ${new Date(res.nextRunAt).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })}.` : ''
+      setNotice({ ok: res.ok !== false, text: res.message + next })
       // Con el formulario se va también el token de la memoria del navegador.
       setForm(null)
+      if (res.id) setChosen(res.id)
     } catch (err) {
       setNotice({ ok: false, text: err instanceof ApiError ? err.message : 'No se pudo completar la operación' })
     } finally {
-      await Promise.all([load(), onChanged()])
+      await onChanged()
       setBusy(null)
     }
   }
 
   const accounts = data?.accounts ?? []
   const active = accounts.find((a) => a.isActive)
+  const selected = accounts.find((a) => a.id === chosen) ?? active
   const names = new Map(accounts.map((a) => [a.id, a.label]))
   const locked = busy !== null || !data?.writable
-
-  function activate(a: AccountView) {
-    void send(
-      a.id,
-      { action: 'activate', id: a.id },
-      `¿Usar "${a.label}" en lugar de "${active?.label ?? 'la actual'}"?\n\n` +
-        `• Se pausará la extracción de "${active?.label ?? 'la actual'}".\n• La de "${a.label}" no se enciende sola.\n` +
-        (a.isOriginal ? '' : '• Continúa solo si Apify autorizó esta cuenta adicional.'),
-    )
-  }
+  const running = Boolean(selected?.isActive && selected.scheduleEnabled)
 
   return (
-    <div className="space-y-3 rounded-xl border border-border p-3 text-xs">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-foreground">Cuentas de Apify</h3>
-        {data && form?.mode !== 'create' && (
-          <Button size="sm" variant="outline" disabled={locked} onClick={() => setForm({ mode: 'create' })}>
-            <Plus className="size-3.5" />
-            Agregar cuenta
-          </Button>
-        )}
+    <div className="space-y-3 rounded-xl border border-primary/40 p-3 text-xs">
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex min-w-0 flex-1 basis-56 flex-col gap-1 text-sm font-semibold text-foreground">
+          Cuenta de Apify para extraer
+          <select
+            className={cn(inputClass, 'font-normal')}
+            value={selected?.id ?? ''}
+            disabled={busy !== null || accounts.length === 0}
+            onChange={(e) => {
+              setChosen(e.target.value)
+              setNotice(null)
+            }}
+          >
+            {accounts.length === 0 && <option value="">{error ? 'No disponible' : 'Cargando…'}</option>}
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label}
+                {a.isActive ? ' (activa)' : ''}
+                {a.usage?.remainingUsd == null ? '' : ` · ${usd(a.usage.remainingUsd)}`}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Button size="sm" variant="outline" className="h-9" disabled={locked || form?.mode === 'create'} onClick={() => setForm({ mode: 'create' })}>
+          <Plus className="size-3.5" />
+          Agregar cuenta
+        </Button>
       </div>
 
       {error && <p className="text-destructive">{error}</p>}
-      {!data && !error && <Loader2 className="size-4 animate-spin text-muted-foreground" aria-label="Cargando cuentas" />}
       {data && !data.writable && <p className="text-muted-foreground">Solo lectura en vistas previas: comparten las cuentas con producción.</p>}
       {notice && (
         <p role="status" className={notice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-destructive'}>
@@ -266,123 +299,192 @@ export function ApifyAccounts({
         </p>
       )}
       {form?.mode === 'create' && (
-        <AccountForm busy={busy === 'create'} onSubmit={(body) => send('create', body)} onCancel={() => setForm(null)} />
+        <NewAccountForm
+          defaultBudget={defaultBudgetUsd(accounts)}
+          busy={busy === 'create'}
+          onSubmit={(body) => send('create', body)}
+          onCancel={() => setForm(null)}
+        />
       )}
 
-      {accounts.map((a) =>
-        form?.mode === 'edit' && form.id === a.id ? (
-          <AccountForm key={a.id} account={a} busy={busy === a.id} onSubmit={(body) => send(a.id, body)} onCancel={() => setForm(null)} />
-        ) : (
-          <article key={a.id} className={cn('space-y-2.5 rounded-xl border p-3', a.isActive ? 'border-primary/50 bg-primary/5' : 'border-border')}>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="text-sm font-semibold text-foreground">{a.label}</span>
-              {a.isActive && <span className="rounded-full bg-primary px-2 py-0.5 text-[0.7rem] font-semibold text-primary-foreground">Activa</span>}
-              <span className="text-muted-foreground">
-                {a.username ? `@${a.username}` : ''} {a.credentials === 'vercel' ? '· credenciales en Vercel' : ''}
-              </span>
-              <span className={cn('ml-auto inline-flex items-center gap-1 font-medium', a.connection.ok === false ? 'text-destructive' : a.connection.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground')}>
-                {a.connection.ok === false ? <TriangleAlert className="size-3.5" /> : a.connection.ok ? <CircleCheck className="size-3.5" /> : null}
-                {a.connection.ok === false ? 'Con problemas' : a.connection.ok ? 'Conectada' : 'Sin comprobar'}
-              </span>
-            </div>
-            {a.connection.ok === false && a.connection.detail && <p className="text-destructive">{a.connection.detail}</p>}
-            <UsageBar account={a} />
-            <p className="text-muted-foreground">
-              Extracción programada: {a.scheduleEnabled === null ? 'sin datos' : a.scheduleEnabled ? 'activa' : 'en pausa'}
-              {a.authorization && ` · Autorización confirmada por ${a.authorization.by ?? '—'} el ${day(a.authorization.at)}${a.authorization.ref ? ` (${a.authorization.ref})` : ''}`}
+      {selected && form?.mode !== 'create' && (
+        <div className="space-y-2.5">
+          <UsageBar account={selected} />
+          {selected.connection.ok === false && selected.connection.detail && <p className="text-destructive">{selected.connection.detail}</p>}
+          {running ? (
+            <p className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
+              <CircleCheck className="size-3.5" />
+              Extrayendo con esta cuenta.
             </p>
-            {!a.isActive && a.scheduleEnabled && (
-              <p className="font-medium text-amber-700 dark:text-amber-400">
-                Esta cuenta no es la activa, pero su extracción sigue encendida y consume crédito. Páusala.
+          ) : (
+            <>
+              <Button
+                className="w-full sm:w-auto"
+                disabled={locked || Boolean(selected.blocked)}
+                onClick={() => send('activate', { action: 'activate_resume', id: selected.id })}
+              >
+                {busy === 'activate' ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
+                {busy === 'activate' ? 'Comprobando y activando…' : 'Activar cuenta y continuar'}
+              </Button>
+              <p className={selected.blocked ? 'text-destructive' : 'text-muted-foreground'}>
+                {selected.blocked
+                  ? `${selected.blocked}${selected.usage?.cycleEnd ? ` El ciclo se renueva el ${day(selected.usage.cycleEnd)}.` : ''}`
+                  : selected.isActive
+                    ? 'La extracción está en pausa. Al reactivarla volverá a consumir crédito.'
+                    : `Se pausa "${active?.label ?? 'la actual'}" y las extracciones programadas siguen con "${selected.label}", que consumirá su propio crédito.`}
               </p>
-            )}
-            <div className="flex flex-wrap gap-2">
-              {!a.isActive && (
-                <Button size="sm" disabled={locked || a.connection.ok === false} onClick={() => activate(a)}>
-                  {busy === a.id && <Loader2 className="size-3.5 animate-spin" />}
-                  Usar esta cuenta
-                </Button>
-              )}
-              <Button size="sm" variant="outline" disabled={locked} onClick={() => send(a.id, { action: 'check', id: a.id })}>
-                <PlugZap className="size-3.5" />
-                Comprobar conexión
-              </Button>
-              {!a.isActive && a.scheduleEnabled && (
-                <Button size="sm" variant="outline" disabled={locked} onClick={() => send(a.id, { action: 'pause', id: a.id })}>
-                  <Pause className="size-3.5" />
-                  Pausar
-                </Button>
-              )}
-              {!a.isOriginal && a.connection.ok === false && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={locked}
-                  onClick={() => send(a.id, { action: 'prepare', id: a.id }, `¿Crear en "${a.label}" lo que falte (Task, webhook y Schedule en pausa)? No lanza ninguna extracción.`)}
-                >
-                  <Wrench className="size-3.5" />
-                  Preparar
-                </Button>
-              )}
-              <Button size="sm" variant="outline" disabled={locked} onClick={() => setForm({ mode: 'edit', id: a.id })}>
-                <Pencil className="size-3.5" />
-                Editar
-              </Button>
-              {!a.isOriginal && !a.isActive && (
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  disabled={locked}
-                  onClick={() =>
-                    send(a.id, { action: 'delete', id: a.id }, `¿Eliminar "${a.label}"? Se borran sus credenciales de forma permanente. El historial se conserva.`)
-                  }
-                >
-                  <Trash2 className="size-3.5" />
-                  Eliminar
-                </Button>
-              )}
-            </div>
-          </article>
-        ),
+            </>
+          )}
+        </div>
       )}
 
-      {data && data.history.length > 0 && (
-        <div>
-          <h4 className="mb-1 font-semibold uppercase tracking-wide text-muted-foreground">Historial por cuenta</h4>
-          <div className="overflow-x-auto">
-            <table className="w-full">
-              <thead className="text-left text-muted-foreground">
-                <tr>
-                  {['Mes', 'Cuenta', 'Corridas', 'Publicaciones', 'Guardadas', 'Costo'].map((h) => (
-                    <th key={h} className="py-1 pr-3 font-medium">
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="tabular-nums">
-                {data.history.map((h) => (
-                  <tr key={`${h.account_id}-${h.month}`} className="border-t border-border">
-                    <td className="py-1.5 pr-3">{monthLabel(h.month)}</td>
-                    <td className="py-1.5 pr-3">{names.get(h.account_id) ?? 'Cuenta eliminada'}</td>
-                    <td className="py-1.5 pr-3">
-                      {h.runs}
-                      {h.failed > 0 && <span className="text-destructive"> ({h.failed} fallidas)</span>}
-                    </td>
-                    <td className="py-1.5 pr-3">{h.posts}</td>
-                    <td className="py-1.5 pr-3">{h.saved}</td>
-                    <td className="py-1.5 pr-3">
-                      {h.runs_without_cost === h.runs ? 'sin dato' : usd(h.cost_usd)}
-                      {h.runs_without_cost > 0 && h.runs_without_cost < h.runs && (
-                        <span className="text-muted-foreground"> + {h.runs_without_cost} corrida(s) sin dato</span>
+      {data && (
+        <details className="border-t border-border pt-2">
+          <summary className="cursor-pointer py-1 font-semibold text-foreground">Administrar cuentas e historial</summary>
+          <div className="mt-2 space-y-3">
+            {accounts.map((a) =>
+              form?.mode === 'edit' && form.id === a.id ? (
+                <EditAccountForm key={a.id} account={a} busy={busy === a.id} onSubmit={(body) => send(a.id, body)} onCancel={() => setForm(null)} />
+              ) : (
+                <article key={a.id} className={cn('space-y-2.5 rounded-xl border p-3', a.isActive ? 'border-primary/50 bg-primary/5' : 'border-border')}>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="text-sm font-semibold text-foreground">{a.label}</span>
+                    {a.isActive && <span className="rounded-full bg-primary px-2 py-0.5 text-[0.7rem] font-semibold text-primary-foreground">Activa</span>}
+                    <span className="text-muted-foreground">
+                      {a.username ? `@${a.username}` : ''} {a.credentials === 'vercel' ? '· credenciales en Vercel' : ''}
+                    </span>
+                    <span
+                      className={cn(
+                        'ml-auto inline-flex items-center gap-1 font-medium',
+                        a.connection.ok === false ? 'text-destructive' : a.connection.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground',
                       )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    >
+                      {a.connection.ok === false ? <TriangleAlert className="size-3.5" /> : a.connection.ok ? <CircleCheck className="size-3.5" /> : null}
+                      {a.connection.ok === false ? 'Con problemas' : a.connection.ok ? 'Conectada' : 'Sin comprobar'}
+                    </span>
+                  </div>
+                  {a.connection.ok === false && a.connection.detail && <p className="text-destructive">{a.connection.detail}</p>}
+                  <UsageBar account={a} />
+                  <p className="text-muted-foreground">
+                    Extracción programada: {a.scheduleEnabled === null ? 'sin datos' : a.scheduleEnabled ? 'activa' : 'en pausa'}
+                    {a.authorization &&
+                      ` · Autorización confirmada por ${a.authorization.by ?? '—'} el ${day(a.authorization.at)}${a.authorization.ref ? ` (${a.authorization.ref})` : ''}`}
+                  </p>
+                  {!a.isActive && a.scheduleEnabled && (
+                    <p className="font-medium text-amber-700 dark:text-amber-400">
+                      Esta cuenta no es la activa, pero su extracción sigue encendida y consume crédito. Páusala.
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" disabled={locked} onClick={() => send(a.id, { action: 'check', id: a.id })}>
+                      <PlugZap className="size-3.5" />
+                      Comprobar conexión
+                    </Button>
+                    {!a.isActive && a.scheduleEnabled && (
+                      <Button size="sm" variant="outline" disabled={locked} onClick={() => send(a.id, { action: 'pause', id: a.id })}>
+                        <Pause className="size-3.5" />
+                        Pausar
+                      </Button>
+                    )}
+                    {!a.isOriginal && a.connection.ok === false && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={locked}
+                        onClick={() =>
+                          send(
+                            a.id,
+                            { action: 'prepare', id: a.id },
+                            `¿Crear en "${a.label}" lo que falte (Task, webhook y Schedule en pausa)? No lanza ninguna extracción.`,
+                          )
+                        }
+                      >
+                        <Wrench className="size-3.5" />
+                        Preparar
+                      </Button>
+                    )}
+                    <Button size="sm" variant="outline" disabled={locked} onClick={() => setForm({ mode: 'edit', id: a.id })}>
+                      <Pencil className="size-3.5" />
+                      Editar
+                    </Button>
+                    {!a.isActive && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={locked || a.connection.ok === false}
+                        onClick={() =>
+                          send(
+                            a.id,
+                            { action: 'activate', id: a.id },
+                            `¿Cambiar a "${a.label}" sin reactivar la extracción? Se pausa "${active?.label ?? 'la actual'}".`,
+                          )
+                        }
+                      >
+                        Cambiar sin reactivar
+                      </Button>
+                    )}
+                    {!a.isOriginal && !a.isActive && (
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={locked}
+                        onClick={() =>
+                          send(
+                            a.id,
+                            { action: 'delete', id: a.id },
+                            `¿Eliminar "${a.label}"? Se borran sus credenciales de forma permanente. El historial se conserva.`,
+                          )
+                        }
+                      >
+                        <Trash2 className="size-3.5" />
+                        Eliminar
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              ),
+            )}
+
+            {data.history.length > 0 && (
+              <div>
+                <h4 className="mb-1 font-semibold uppercase tracking-wide text-muted-foreground">Historial por cuenta</h4>
+                <div className="overflow-x-auto">
+                  <table className="w-full">
+                    <thead className="text-left text-muted-foreground">
+                      <tr>
+                        {['Mes', 'Cuenta', 'Corridas', 'Publicaciones', 'Guardadas', 'Costo'].map((h) => (
+                          <th key={h} className="py-1 pr-3 font-medium">
+                            {h}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="tabular-nums">
+                      {data.history.map((h) => (
+                        <tr key={`${h.account_id}-${h.month}`} className="border-t border-border">
+                          <td className="py-1.5 pr-3">{monthLabel(h.month)}</td>
+                          <td className="py-1.5 pr-3">{names.get(h.account_id) ?? 'Cuenta eliminada'}</td>
+                          <td className="py-1.5 pr-3">
+                            {h.runs}
+                            {h.failed > 0 && <span className="text-destructive"> ({h.failed} fallidas)</span>}
+                          </td>
+                          <td className="py-1.5 pr-3">{h.posts}</td>
+                          <td className="py-1.5 pr-3">{h.saved}</td>
+                          <td className="py-1.5 pr-3">
+                            {h.runs_without_cost === h.runs ? 'sin dato' : usd(h.cost_usd)}
+                            {h.runs_without_cost > 0 && h.runs_without_cost < h.runs && (
+                              <span className="text-muted-foreground"> + {h.runs_without_cost} corrida(s) sin dato</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
-        </div>
+        </details>
       )}
     </div>
   )

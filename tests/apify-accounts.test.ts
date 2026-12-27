@@ -243,3 +243,82 @@ test('comprobar la original: acepta el webhook ligado al Actor y distingue lo qu
   assert.ok(!missing.includes('Preparar'), 'la original no tiene ese botón')
   assert.deepEqual(w.log, [], 'comprobar nunca escribe en Apify')
 })
+
+const GO = { usdPerPost: 0.007, confirm: false }
+
+test('alta mínima: nombre, token y autorización bastan; presupuesto predeterminado con corte', async () => {
+  const w = setup()
+  const minimal = { label: 'Negocio', token: TOKEN_B, authorized: true }
+  const { id } = await w.service.create(minimal, 'op@x.com')
+  assert.deepEqual([w.get(id).monthly_budget_usd, w.get(id).auto_pause, w.get(id).usage_usd], [4, true, 0])
+  assert.equal(w.apify[TOKEN_B].tasks[0].input.resultsLimit, 9)
+
+  // Hereda el tope de la cuenta activa, sin pasar del máximo del plan ($5).
+  const other = setup()
+  await other.service.update(O, { budgetUsd: 3 })
+  assert.equal(other.get((await other.service.create(minimal, 'op@x.com')).id).monthly_budget_usd, 3)
+  const high = setup()
+  await high.service.update(O, { budgetUsd: 50 })
+  assert.equal(high.get((await high.service.create(minimal, 'op@x.com')).id).monthly_budget_usd, 5)
+})
+
+test('activar y continuar: pausa la anterior, cambia y enciende la nueva, en ese orden', async () => {
+  const w = setup()
+  const { id } = await w.create()
+  w.log.length = 0
+  const r = await w.service.activateAndResume(id, { ...GO, confirm: true })
+  assert.equal(r.ok, true)
+  assert.deepEqual(w.log, ['userO PUT /schedules/schO enabled=false', 'userB PUT /schedules/schedules-userB enabled=true'])
+  assert.deepEqual(w.rows.filter((x) => x.is_active).map((x) => x.id), [id])
+  // Repetir no cambia nada; y con la activa en pausa, la reactiva.
+  w.log.length = 0
+  await w.service.activateAndResume(id, { ...GO, confirm: true })
+  assert.deepEqual(w.log, [])
+  await w.service.pause(id)
+  await w.service.activateAndResume(id, { ...GO, confirm: true })
+  assert.equal(w.apify[TOKEN_B].schedules[0].isEnabled, true)
+})
+
+test('activar y continuar: con el tope alcanzado o sin confirmar la advertencia no cambia nada', async () => {
+  const w = setup()
+  const { id } = await w.create()
+  const untouched = () => {
+    assert.equal(w.get(O).is_active, true)
+    assert.equal(w.apify[ENV.APIFY_TOKEN].schedules[0].isEnabled, true)
+    assert.equal(w.apify[TOKEN_B].schedules[0].isEnabled, false)
+  }
+  w.apify[TOKEN_B].used = 4
+  await assert.rejects(w.service.activateAndResume(id, { ...GO, confirm: true }), /tope mensual/)
+  untouched()
+  w.apify[TOKEN_B].used = 3.95
+  await assert.rejects(w.service.activateAndResume(id, GO), (e: { code?: string }) => e.code === 'budget_warning')
+  untouched()
+  assert.equal((await w.service.activateAndResume(id, { ...GO, confirm: true })).ok, true)
+})
+
+test('activar y continuar: completa sola la preparación; si no puede, no cambia', async () => {
+  let broken = true
+  const w = setup({ fail: (u, m, p) => (broken && u === 'userB' && m === 'POST' && p === '/webhooks' ? 500 : undefined) })
+  const { id } = await w.create()
+  await assert.rejects(w.service.activateAndResume(id, { ...GO, confirm: true }), /HTTP 500/)
+  assert.equal(w.get(O).is_active, true)
+  broken = false
+  assert.equal((await w.service.activateAndResume(id, { ...GO, confirm: true })).ok, true)
+  assert.equal(w.apify[TOKEN_B].webhooks.length, 1)
+})
+
+test('activar y continuar: si falla la anterior no cambia; si falla la nueva, ninguna gasta', async () => {
+  const first = setup({ fail: (u, m) => (u === 'userO' && m === 'PUT' ? 500 : undefined) })
+  const a = await first.create()
+  await assert.rejects(first.service.activateAndResume(a.id, { ...GO, confirm: true }), /no se pudo pausar/)
+  assert.equal(first.get(O).is_active, true)
+  assert.equal(first.apify[TOKEN_B].schedules[0].isEnabled, false)
+
+  const second = setup({ fail: (u, m, p) => (u === 'userB' && m === 'PUT' && p.startsWith('/schedules') ? 500 : undefined) })
+  const b = await second.create()
+  const r = await second.service.activateAndResume(b.id, { ...GO, confirm: true })
+  assert.deepEqual([r.ok, second.get(b.id).is_active], [false, true])
+  assert.match(r.message, /sigue en pausa/)
+  assert.equal(second.apify[ENV.APIFY_TOKEN].schedules[0].isEnabled, false)
+  assert.equal(second.apify[TOKEN_B].schedules[0].isEnabled, false)
+})

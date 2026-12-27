@@ -15,14 +15,17 @@ La cuenta de siempre aparece como "Cuenta principal", activa, con las credencial
 
 | Acción | Qué hace |
 |---|---|
-| Agregar | Valida el token, lo cifra y crea en esa cuenta la Task (copia de la activa), el webhook y el Schedule **en pausa**. No gasta nada |
-| Usar esta cuenta | Comprueba la nueva, pausa la anterior y cambia. **No** enciende la nueva |
+| Agregar cuenta | Pide nombre, token y autorización. Valida el token, lo cifra, lee su consumo y crea en esa cuenta la Task (copia de la activa), el webhook y el Schedule **en pausa**. No gasta nada |
+| **Activar cuenta y continuar** | Con la cuenta elegida en el selector: la comprueba, crea lo que le falte, revisa el presupuesto, pausa la anterior, cambia y **enciende** la extracción. También reactiva la cuenta activa si está en pausa |
+| Cambiar sin reactivar | Pausa la anterior y cambia, sin encender la nueva |
 | Comprobar conexión | Revisa token, Task, webhook y Schedule |
 | Preparar | Vuelve a crear lo que falte |
 | Editar | Nombre, tope, corte automático y token (solo de la misma cuenta de Apify) |
 | Eliminar | Pausa su Schedule y borra sus credenciales. Conserva el historial. No aplica a la original ni a la activa |
 
 - Hay **una sola cuenta activa** y el cambio es siempre manual. No hay cambio automático por crédito agotado ni por error.
+- Selector y "Agregar cuenta" están arriba; el resto, en "Administrar cuentas e historial".
+- "Activar cuenta y continuar" enciende el Schedule: la corrida sale a su hora programada, no al instante. Si el último paso falla, ninguna cuenta queda gastando.
 - Si no se puede pausar la cuenta anterior, no se cambia: habría dos gastando a la vez.
 - Una corrida que termina después del cambio sí se guarda: cada cuenta tiene su webhook y su secreto.
 - Si una cuenta inactiva lanza una corrida programada, se guarda lo extraído y se pausa su Schedule.
@@ -32,10 +35,11 @@ La cuenta de siempre aparece como "Cuenta principal", activa, con las credencial
 
 | Necesidad | Dónde |
 |---|---|
-| Tope y corte automático por cuenta | Panel → Editar |
+| Tope y corte automático por cuenta | Panel → Administrar cuentas → Editar |
 | Frecuencia y publicaciones por grupo de la cuenta activa | Panel |
 | Frenar todos los lanzamientos de la app | `APIFY_LAUNCHES_DISABLED=1` en Vercel. **No** detiene el Schedule |
 
+- **Predeterminado:** una cuenta nueva toma el tope de la activa (si no tiene, el de la original, y si no, $4), sin pasar del máximo de su plan y con corte automático. Se puede cambiar en el alta o después.
 - **Bloqueo:** al llegar al tope no se puede lanzar ni reactivar.
 - **Advertencia:** si una corrida, o las que faltan hasta la renovación, pueden superar lo disponible, se pide confirmación. Se calcula con el costo máximo: grupos × publicaciones por grupo × costo por publicación medido.
 - "Saldo disponible" es lo que queda hasta el menor entre tu tope y el límite de consumo que informa Apify.
@@ -57,4 +61,4 @@ Cada corrida guarda su cuenta y su costo facturado. Apify solo conserva las corr
 
 ## Volver atrás
 
-En el panel, "Usar esta cuenta" sobre la principal. Para revertir el código basta con desplegar la versión anterior: las columnas y la tabla nuevas quedan sin uso. Si guardaste el token de la principal en el panel, comprueba antes que `APIFY_TOKEN` en Vercel siga vigente.
+En el panel, elige la principal en el selector y pulsa "Activar cuenta y continuar" (o "Cambiar sin reactivar"). Para revertir el código basta con desplegar la versión anterior: las columnas y la tabla nuevas quedan sin uso. Si guardaste el token de la principal en el panel, comprueba antes que `APIFY_TOKEN` en Vercel siga vigente.
