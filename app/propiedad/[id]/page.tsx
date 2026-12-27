@@ -7,7 +7,6 @@ import {
   ArrowLeft,
   BadgeCheck,
   BedDouble,
-  Bath,
   CalendarClock,
   Car,
   ChevronRight,
@@ -21,7 +20,9 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { PropertyGallery } from '@/components/property-gallery'
-import { WhatsAppCta } from '@/components/whatsapp-cta'
+import { ContactButton } from '@/components/contact-button'
+import { TrustBadge } from '@/components/trust-badge'
+import { listingTrust, publicPetsPolicy, realImages, roomsLabel } from '@/lib/listing-trust'
 import { getPropertyById, type Property } from '@/lib/store'
 import { SupabaseNotConfiguredError } from '@/lib/store'
 import { usePublicProfile } from '@/lib/auth'
@@ -107,17 +108,16 @@ export default function PropertyDetailPage() {
   }
 
   const p = property
-  const whatsappMessage = `Hola, vi tu propiedad "${p.title}" en Renta Segura Mexicali y me interesa. ¿Sigue disponible?`
+  const trust = listingTrust(p, owner)
+  const petsPolicy = publicPetsPolicy(p)
+  const rooms = roomsLabel(p)
+  const images = realImages(p.images)
 
   const specs = [
     p.coolingType && { icon: Snowflake, label: 'Clima', value: p.coolingType },
     p.parking && { icon: Car, label: 'Estacionamiento', value: p.parking },
-    p.petsPolicy && { icon: PawPrint, label: 'Mascotas', value: p.petsPolicy },
-    (p.bedrooms || p.bathrooms) && {
-      icon: BedDouble,
-      label: 'Distribución',
-      value: `${p.bedrooms ?? 0} Recámaras, ${p.bathrooms ?? 0} Baños`,
-    },
+    petsPolicy && { icon: PawPrint, label: 'Mascotas', value: petsPolicy },
+    rooms && { icon: BedDouble, label: 'Distribución', value: rooms },
   ].filter(Boolean) as { icon: typeof Snowflake; label: string; value: string }[]
 
   return (
@@ -141,10 +141,7 @@ export default function PropertyDetailPage() {
       <main className="mx-auto max-w-6xl px-4 py-6">
         {/* Title block */}
         <div className="mb-5 flex flex-col gap-3">
-          <span className="inline-flex w-fit items-center gap-1.5 rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground shadow-sm">
-            <BadgeCheck className="size-4" />
-            Dueño Verificado con Renta Segura
-          </span>
+          <TrustBadge trust={trust} />
           <h1 className="text-balance font-display text-2xl font-extrabold tracking-tight text-foreground sm:text-3xl">
             {p.title}
           </h1>
@@ -154,7 +151,7 @@ export default function PropertyDetailPage() {
             <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300">
               {hiddenReason(p) === 'rentada'
                 ? 'Esta propiedad ya fue rentada.'
-                : 'Este anuncio tiene más de 30 días y puede que ya no esté disponible. Confirma con el dueño antes de contactar.'}
+                : 'Este anuncio tiene más de 30 días y puede que ya no esté disponible. Pregunta si sigue disponible.'}
             </p>
           )}
         </div>
@@ -162,9 +159,9 @@ export default function PropertyDetailPage() {
         {/* Gallery */}
         <PropertyGallery
           images={
-            p.images.length > 0
-              ? p.images.map((src) => ({ src, alt: p.title }))
-              : [{ src: '/images/depto-uabc.png', alt: p.title }]
+            images.length > 0
+              ? images.map((src) => ({ src, alt: p.title }))
+              : [{ src: '/placeholder.svg', alt: 'Este anuncio no tiene fotos' }]
           }
         />
 
@@ -223,7 +220,7 @@ export default function PropertyDetailPage() {
                 <h2 className="mb-3 font-display text-lg font-bold text-foreground">
                   Descripción
                 </h2>
-                <p className="text-pretty text-sm leading-relaxed text-foreground/90">
+                <p className="whitespace-pre-line text-pretty text-sm leading-relaxed text-foreground/90">
                   {p.description}
                 </p>
               </section>
@@ -256,23 +253,36 @@ export default function PropertyDetailPage() {
               </section>
             )}
 
-            {/* Security & reputation */}
-            <section className="rounded-2xl border border-accent/30 bg-accent/5 p-5 shadow-sm">
-              <div className="flex items-start gap-4">
-                <span className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
-                  <ShieldCheck className="size-6" />
-                </span>
-                <div>
-                  <h2 className="font-display text-lg font-bold text-foreground">
-                    Seguridad y reputación
-                  </h2>
-                  <p className="mt-1 text-pretty text-sm leading-relaxed text-muted-foreground">
-                    Esta propiedad fue validada por el equipo de Renta Segura. Identidad del
-                    propietario confirmada y sin antecedentes de retención injustificada de
-                    depósitos.
-                  </p>
-                </div>
-              </div>
+            {/* Seguridad: solo se afirma lo comprobado */}
+            <section
+              className={
+                trust === 'verificado'
+                  ? 'rounded-2xl border border-accent/30 bg-accent/5 p-5 shadow-sm'
+                  : 'rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 shadow-sm'
+              }
+            >
+              <h2 className="flex items-center gap-2 font-display text-lg font-bold text-foreground">
+                {trust === 'verificado' ? (
+                  <ShieldCheck className="size-5 text-accent" />
+                ) : (
+                  <TriangleAlert className="size-5 text-amber-700 dark:text-amber-400" />
+                )}
+                {trust === 'verificado' ? 'Identidad verificada' : 'Antes de pagar, comprueba'}
+              </h2>
+              <p className="mt-2 text-pretty text-sm leading-relaxed text-foreground/90">
+                {trust === 'verificado'
+                  ? 'Renta Segura comprobó la identidad de quien publica. Aun así, visita la propiedad y firma contrato antes de pagar.'
+                  : trust === 'facebook'
+                    ? 'Este anuncio se tomó de un grupo de Facebook. Renta Segura no ha verificado al dueño ni la propiedad.'
+                    : 'Renta Segura no ha verificado al dueño ni la propiedad.'}
+              </p>
+              {trust !== 'verificado' && (
+                <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-relaxed text-foreground/90">
+                  <li>No envíes depósitos ni apartados sin haber visto la propiedad por dentro.</li>
+                  <li>Pide identificación y un documento que acredite que puede rentarla.</li>
+                  <li>Firma contrato y guarda comprobante de cada pago.</li>
+                </ul>
+              )}
             </section>
           </div>
 
@@ -295,10 +305,6 @@ export default function PropertyDetailPage() {
                     {p.price != null ? 'MXN / mes' : 'Precio no publicado'}
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent">
-                  <BadgeCheck className="size-3.5" />
-                  Verificado
-                </span>
               </div>
 
               <dl className="flex flex-col gap-3 py-4 text-sm">
@@ -339,11 +345,8 @@ export default function PropertyDetailPage() {
               </dl>
 
               <div className="mt-4 hidden lg:block">
-                <WhatsAppCta phone={p.whatsapp} message={whatsappMessage} />
+                <ContactButton property={p} showPreview />
               </div>
-              <p className="mt-3 hidden text-center text-xs text-muted-foreground lg:block">
-                Trato directo, sin intermediarios ni comisiones ocultas.
-              </p>
             </div>
           </aside>
         </div>
@@ -368,7 +371,7 @@ export default function PropertyDetailPage() {
             </p>
           </div>
           <div className="flex-1">
-            <WhatsAppCta phone={p.whatsapp} message={whatsappMessage} label="WhatsApp" showPreview={false} />
+            <ContactButton property={p} label="WhatsApp" facebookLabel="Ver en Facebook" />
           </div>
         </div>
       </div>

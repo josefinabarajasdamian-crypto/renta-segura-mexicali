@@ -23,6 +23,7 @@ import { PhotoPicker } from '@/components/property-wizard/photo-picker'
 import { mexicaliZones } from '@/lib/data'
 import { saveProperty } from '@/lib/store'
 import { uploadPropertyImages } from '@/lib/supabase'
+import { normalizeWhatsapp } from '@/lib/whatsapp'
 import { useAuth } from '@/lib/auth'
 
 type ScanStatus = 'idle' | 'scanning' | 'scanned' | 'error'
@@ -105,14 +106,6 @@ function dataUrlToBlob(dataUrl: string): Blob {
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return new Blob([bytes], { type: mime })
-}
-
-function normalizeWhatsapp(raw: string): string {
-  const digits = raw.replace(/\D/g, '')
-  if (!digits) return ''
-  if (digits.startsWith('52')) return digits
-  if (digits.length === 10) return `52${digits}`
-  return digits
 }
 
 function applyScanResult(data: ScanResult): FormState {
@@ -234,6 +227,13 @@ export default function ImportarPage() {
       return
     }
 
+    const whatsapp = normalizeWhatsapp(form.telefono)
+    if (!whatsapp) {
+      setPublishError('Escribe un teléfono válido de 10 dígitos.')
+      setPublishing(false)
+      return
+    }
+
     try {
       const filesToUpload = [
         ...(imagePreview ? [dataUrlToBlob(imagePreview)] : []),
@@ -244,18 +244,19 @@ export default function ImportarPage() {
 
       await saveProperty({
         userId: user.id,
-        images: uploadedImages.length > 0 ? uploadedImages : ['/images/depto-uabc.png'],
-        price: Number(form.precio) || 0,
+        images: uploadedImages,
+        price: Number(form.precio) || null,
         title: form.titulo || `Propiedad en ${form.zona || 'Mexicali'}`,
         location: `${form.zona || 'Mexicali'}, Mexicali`,
         zone: form.zona,
         tags,
-        whatsapp: normalizeWhatsapp(form.telefono) || '526860000000',
+        whatsapp: whatsapp,
         bedrooms: form.recamaras,
         bathrooms: form.banos,
         coolingType: form.clima || undefined,
-        petsPolicy: form.mascotas ? 'Cualquier mascota' : 'No acepta',
+        petsPolicy: form.mascotas ? 'Acepta mascotas' : undefined,
         description: form.descripcion || undefined,
+        source: 'captura_facebook',
       })
       router.push('/')
     } catch (err) {
@@ -265,7 +266,11 @@ export default function ImportarPage() {
   }
 
   const showForm = status === 'scanned' || (status === 'error' && imagePreview)
-  const canPublish = form.titulo.trim() !== '' && Number(form.precio) > 0 && form.zona.trim() !== ''
+  const canPublish =
+    form.titulo.trim() !== '' &&
+    Number(form.precio) > 0 &&
+    form.zona.trim() !== '' &&
+    normalizeWhatsapp(form.telefono) !== null
 
   return (
     <div className="min-h-screen bg-muted/40 pb-28">
@@ -406,7 +411,7 @@ export default function ImportarPage() {
                   />
                 </div>
               </FormField>
-              <FormField label="Teléfono / WhatsApp">
+              <FormField label="Teléfono / WhatsApp" hint="Obligatorio: 10 dígitos de quien publica el anuncio">
                 <input
                   type="text"
                   value={form.telefono}

@@ -21,3 +21,10 @@ export function toRoomCount(value: unknown): number | null {
   if (n < 0 || n > MAX_ROOMS) return null
   return Math.round(n)
 }
+
+// Sin mención en el anuncio no se afirma nada (antes quedaba "No acepta").
+export function petsPolicyFrom(allowsPets: boolean | null | undefined): string | null {
+  if (allowsPets === true) return 'Acepta mascotas'
+  if (allowsPets === false) return 'No acepta mascotas'
+  return null
+}

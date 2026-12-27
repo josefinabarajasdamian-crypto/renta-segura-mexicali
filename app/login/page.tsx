@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { ShieldCheck, Loader2, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { signIn, useAuth } from '@/lib/auth'
+import { safeRedirectPath } from '@/lib/safe-redirect'
 
 export default function LoginPage() {
   const router = useRouter()
@@ -27,7 +28,7 @@ export default function LoginPage() {
     setError(null)
     try {
       await signIn({ email, password })
-      const redirect = new URLSearchParams(window.location.search).get('redirect') || '/dashboard'
+      const redirect = safeRedirectPath(new URLSearchParams(window.location.search).get('redirect'))
       router.push(redirect)
       router.refresh()
     } catch (err) {

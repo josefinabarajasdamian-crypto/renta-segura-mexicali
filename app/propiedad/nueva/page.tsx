@@ -14,16 +14,9 @@ import { PublishSuccessModal } from '@/components/property-wizard/publish-succes
 import { defaultFormData, wizardSteps, type PropertyFormData } from '@/components/property-wizard/types'
 import { saveProperty } from '@/lib/store'
 import { uploadPropertyImages } from '@/lib/supabase'
+import { FormField } from '@/components/property-wizard/form-field'
+import { normalizeWhatsapp } from '@/lib/whatsapp'
 import { useAuth } from '@/lib/auth'
-
-const IMAGE_BY_TYPE: Record<string, string> = {
-  Departamento: '/images/depto-uabc.png',
-  Casa: '/images/casa-prohogar.png',
-  Cuarto: '/images/studio-palaco.png',
-  Estudio: '/images/studio-palaco.png',
-}
-
-const OWNER_WHATSAPP = '526861112233'
 
 function buildTags(data: PropertyFormData): string[] {
   const tags: string[] = []
@@ -43,6 +36,9 @@ export default function NuevaPropiedadPage() {
   const [shortLink, setShortLink] = useState<string | null>(null)
   const [publishing, setPublishing] = useState(false)
   const [publishError, setPublishError] = useState<string | null>(null)
+
+  // null = no editado: se usa el teléfono del perfil.
+  const [phone, setPhone] = useState<string | null>(null)
 
   const totalSteps = wizardSteps.length
   const isLastStep = step === totalSteps
@@ -65,6 +61,12 @@ export default function NuevaPropiedadPage() {
       return
     }
 
+    const whatsapp = normalizeWhatsapp(phone ?? profile?.phone)
+    if (!whatsapp) {
+      setPublishError('Escribe un WhatsApp válido de 10 dígitos para que puedan contactarte.')
+      return
+    }
+
     setPublishing(true)
     setPublishError(null)
     try {
@@ -73,16 +75,13 @@ export default function NuevaPropiedadPage() {
 
       const created = await saveProperty({
         userId: user.id,
-        images:
-          uploadedImages.length > 0
-            ? uploadedImages
-            : [IMAGE_BY_TYPE[formData.propertyType] ?? '/images/depto-uabc.png'],
-        price: Number(formData.rentPrice) || 0,
+        images: uploadedImages,
+        price: Number(formData.rentPrice) || null,
         title: `${formData.propertyType || 'Propiedad'} en ${formData.zone || 'Mexicali'}`,
         location: `${formData.zone || 'Mexicali'}, Mexicali`,
         zone: formData.zone,
         tags: buildTags(formData),
-        whatsapp: profile?.phone ? profile.phone.replace(/\D/g, '') : OWNER_WHATSAPP,
+        whatsapp,
         propertyType: formData.propertyType,
         deposit: Number(formData.deposit) || undefined,
         contractDuration: formData.contractDuration,
@@ -136,7 +135,21 @@ export default function NuevaPropiedadPage() {
           {step === 1 && <StepLocation data={formData} update={update} />}
           {step === 2 && <StepClimate data={formData} update={update} />}
           {step === 3 && <StepRules data={formData} update={update} />}
-          {step === 4 && <StepPreview data={formData} />}
+          {step === 4 && (
+            <div className="space-y-5">
+              <FormField label="WhatsApp de contacto" hint="A este número te escribirán los interesados">
+                <input
+                  type="tel"
+                  autoComplete="tel"
+                  value={phone ?? profile?.phone ?? ''}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="686 123 4567"
+                  className="h-11 w-full rounded-xl border border-input bg-background px-4 text-sm text-foreground outline-none ring-ring/40 placeholder:text-muted-foreground focus-visible:ring-2"
+                />
+              </FormField>
+              <StepPreview data={formData} />
+            </div>
+          )}
         </div>
       </main>
 

@@ -28,8 +28,6 @@ export function ListingsSection() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const [view, setView] = useState<View>('directorio')
-  // Simula si el usuario que mira es un agente/propietario.
-  const [isAgent, setIsAgent] = useState(false)
   const [showDemandForm, setShowDemandForm] = useState(false)
   const { profile } = useAuth()
   const isTenant = profile?.role === 'inquilino'
@@ -102,7 +100,7 @@ export function ListingsSection() {
             )}
           >
             <LayoutGrid className="size-4" />
-            Directorio Verificado
+            Directorio de Rentas
           </button>
           <button
             role="tab"
@@ -125,10 +123,10 @@ export function ListingsSection() {
         <div className="mt-10" id="directorio-panel" role="tabpanel">
           <div className="mb-6 flex flex-col gap-1 text-center sm:text-left">
             <h2 className="font-display text-2xl font-extrabold tracking-tight text-foreground">
-              Directorio Verificado
+              Directorio de Rentas
             </h2>
             <p className="text-sm text-muted-foreground">
-              Propiedades revisadas una por una. Contacta directo, sin intermediarios.
+              Los anuncios de Facebook no están verificados. Visita la propiedad antes de pagar.
             </p>
           </div>
 
@@ -237,28 +235,6 @@ export function ListingsSection() {
             />
           ) : (
             <>
-              <div className="mb-6 flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-secondary/40 px-4 py-2.5 text-xs text-muted-foreground sm:justify-start">
-                <span>Vista previa como:</span>
-                <button
-                  onClick={() => setIsAgent(false)}
-                  className={cn(
-                    'rounded-md px-2.5 py-1 font-medium transition-colors',
-                    !isAgent ? 'bg-card text-foreground shadow-sm' : 'hover:text-foreground',
-                  )}
-                >
-                  Inquilino
-                </button>
-                <button
-                  onClick={() => setIsAgent(true)}
-                  className={cn(
-                    'rounded-md px-2.5 py-1 font-medium transition-colors',
-                    isAgent ? 'bg-card text-foreground shadow-sm' : 'hover:text-foreground',
-                  )}
-                >
-                  Propietario / Agente
-                </button>
-              </div>
-
               {demandsError ? (
                 <EmptyState icon={TriangleAlert} message={demandsError.message} />
               ) : demandsLoading ? (
@@ -268,7 +244,7 @@ export function ListingsSection() {
               ) : (
                 <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
                   {demands.map((demand) => (
-                    <DemandCard key={demand.id} demand={demand} isAgent={isAgent} />
+                    <DemandCard key={demand.id} demand={demand} />
                   ))}
                 </div>
               )}

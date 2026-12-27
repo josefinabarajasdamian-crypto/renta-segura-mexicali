@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { toRoomCount } from './apify-sync/field-sanitizers'
+import { petsPolicyFrom, toRoomCount } from './apify-sync/field-sanitizers'
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
 const PROPERTY_IMAGES_BUCKET = 'property-images'
@@ -82,7 +82,7 @@ interface ParsedListing {
   AC_type: string | null
   bedrooms: number | null
   bathrooms: number | null
-  allowsPets: boolean
+  allowsPets: boolean | null
   phone: string | null
 }
 
@@ -100,7 +100,7 @@ Responde ÚNICAMENTE con un objeto JSON estricto (sin markdown, sin texto extra)
   "AC_type": string | null,
   "bedrooms": number | null,
   "bathrooms": number | null,
-  "allowsPets": boolean,
+  "allowsPets": boolean | null,
   "phone": string | null
 }
 
@@ -112,6 +112,7 @@ Reglas:
 - Si se te proporciona una imagen del volante/publicación y el precio no aparece en el texto, revisa si el precio está escrito en la imagen y úsalo.
 - "zone" es la colonia o fraccionamiento de Mexicali mencionado.
 - "AC_type" describe el equipo de clima mencionado (minisplit, aire central, etc.), o null si no se menciona.
+- "allowsPets" es true si el texto dice que acepta mascotas, false solo si dice expresamente que NO las acepta, y null si no lo menciona.
 - "phone" es el número de WhatsApp o celular visible en el texto, o null si no aparece.`
 
 interface FetchedImage {
@@ -475,7 +476,7 @@ export async function processApifyPosts(
           cooling_type: parsed.AC_type,
           bedrooms: toRoomCount(parsed.bedrooms),
           bathrooms: toRoomCount(parsed.bathrooms),
-          pets_policy: parsed.allowsPets ? 'Cualquier mascota' : 'No acepta',
+          pets_policy: petsPolicyFrom(parsed.allowsPets),
           tags: [],
           status: 'Disponible',
           source: 'apify_facebook',
@@ -590,7 +591,7 @@ async function updateExistingFromPost(
           cooling_type: parsed.AC_type,
           bedrooms: toRoomCount(parsed.bedrooms),
           bathrooms: toRoomCount(parsed.bathrooms),
-          pets_policy: parsed.allowsPets ? 'Cualquier mascota' : 'No acepta',
+          pets_policy: petsPolicyFrom(parsed.allowsPets),
           description: post.text || null,
         }
       : {
