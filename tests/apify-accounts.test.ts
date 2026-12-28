@@ -598,6 +598,14 @@ test('recuperación: si el hueco se cerró mientras se esperaba el bloqueo, no s
   assert.equal(w.apify[TOKEN_O].runs.length, 1)
 })
 
+test('en pausa, el aviso de una corrida vieja no lanza una recuperación', async () => {
+  const w = setup()
+  w.apify[TOKEN_O].used = 0
+  await w.service.pauseActive()
+  await assert.rejects(w.recover(O), /en pausa/)
+  assert.equal(w.apify[TOKEN_O].runs.length, 0)
+})
+
 // ---------------------------------------------------------------- respaldo y verificación
 
 test('respaldo: guarda todo sin secretos y la restauración devuelve Apify a su estado original, en pausa', async () => {

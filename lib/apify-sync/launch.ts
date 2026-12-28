@@ -140,10 +140,13 @@ export async function launchRecovery(deps: LaunchDeps, accountId: string | null,
     if (!(await deps.requests.recoveryStillNeeded(requestId))) throw new ControlError('el hueco ya no necesita recuperación')
     if (await deps.requests.manualInProgress()) throw new ControlError('hay una extracción en curso que puede cubrirlo')
     const taskId = await deps.resolveTaskId(account)
+    const control = createApifyControl(account.token, taskId, { fetchImpl: deps.fetchImpl })
+    // En pausa no se gasta: el aviso de una corrida vieja no puede lanzar otra.
+    if (!(await control.listTaskSchedules()).some((x) => x.enabled)) throw new ControlError('la extracción está en pausa')
     const price = await deps.usdPerPost()
     const { leftUsd } = await assertBudget({
       limits: account.limits,
-      control: createApifyControl(account.token, taskId, { fetchImpl: deps.fetchImpl }),
+      control,
       volume: { groups: 1, runs: 1, maxPosts: input.resultsLimit * input.startUrls.length },
       usdPerPost: price,
       committedUsd: await deps.requests.committedUsd(account.id, requestId),
