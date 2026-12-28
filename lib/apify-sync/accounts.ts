@@ -158,7 +158,7 @@ export interface HistoryRow {
 }
 
 export interface NewProject {
-  config: Omit<ExtractionConfig, 'version'>
+  config: Omit<ExtractionConfig, 'version' | 'restored_at'>
   groups: Array<{ key: string; url: string }>
   sourceAccountId: string | null
   /** Lo que tenía la Task, para poder volver. */
@@ -183,6 +183,8 @@ export interface AccountStore extends LockStore {
   project(): Promise<Project | null>
   initProject(p: NewProject, by: string): Promise<void>
   updateConfig(patch: Partial<Pick<ExtractionConfig, 'input' | 'cron'>>, by: string): Promise<void>
+  backup(): Promise<{ sourceAccountId: string | null; state: Record<string, unknown> } | null>
+  setRestored(restored: boolean): Promise<void>
   /** Agrega un grupo o recupera uno eliminado. */
   putGroup(g: { key: string; url: string; name: string | null; resultsLimit: number | null }, by: string): Promise<void>
   updateGroup(key: string, patch: GroupPatch): Promise<void>
@@ -267,7 +269,7 @@ export function createAccountStore(admin: SupabaseClient): AccountStore {
     },
     async project() {
       const [config, groups] = await Promise.all([
-        admin.from('apify_extraction_config').select('actor_id, input, task_options, cron, timezone, default_budget_usd, version').maybeSingle(),
+        admin.from('apify_extraction_config').select('actor_id, input, task_options, cron, timezone, default_budget_usd, version, restored_at').maybeSingle(),
         admin.from('fb_groups').select('group_key, url, name, status, results_limit').is('deleted_at', null).order('created_at').order('group_key'),
       ])
       if (config.error) throw new AccountStoreError('apify_extraction_config', config.error)
@@ -284,6 +286,15 @@ export function createAccountStore(admin: SupabaseClient): AccountStore {
     },
     async updateConfig(patch, by) {
       const { error } = await admin.from('apify_extraction_config').update({ ...patch, updated_by: by }).eq('id', true)
+      if (error) throw new AccountStoreError('apify_extraction_config', error)
+    },
+    async backup() {
+      const { data, error } = await admin.from('apify_extraction_config').select('source_account_id, initial_state').maybeSingle()
+      if (error) throw new AccountStoreError('apify_extraction_config', error)
+      return data?.initial_state ? { sourceAccountId: data.source_account_id as string | null, state: data.initial_state as Record<string, unknown> } : null
+    },
+    async setRestored(restored) {
+      const { error } = await admin.from('apify_extraction_config').update({ restored_at: restored ? new Date().toISOString() : null }).eq('id', true)
       if (error) throw new AccountStoreError('apify_extraction_config', error)
     },
     async putGroup(g, by) {

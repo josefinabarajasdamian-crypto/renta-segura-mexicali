@@ -224,7 +224,7 @@ export async function GET(req: Request) {
   const usdPerPost = await loadUsdPerPost(admin)
   const budgetWarningText = launchBlockReason(account.limits, budget)
     ? null
-    : budgetWarning({ mode: 'schedule', volume, usdPerPost, budget, intervalMinutes: schedule?.intervalMinutes })
+    : budgetWarning({ volume, usdPerPost, budget, intervalMinutes: schedule?.intervalMinutes })
   if (budgetWarningText && schedule?.enabled) escalate('atencion', 'Las corridas programadas pueden superar el presupuesto')
 
   return NextResponse.json({

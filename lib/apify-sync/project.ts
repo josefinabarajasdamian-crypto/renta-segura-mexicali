@@ -12,6 +12,8 @@ export interface ExtractionConfig {
   timezone: string
   default_budget_usd: number
   version: number
+  /** Se restauró la copia original de Apify: no sincronizar hasta que lo pida el operador. */
+  restored_at: string | null
 }
 
 export interface FbGroup {

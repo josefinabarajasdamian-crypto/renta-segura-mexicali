@@ -82,15 +82,18 @@ test('si no se puede leer un Schedule, no se da la pausa por hecha', async () =>
 
 const usage = (usedUsd: number, limitUsd: number | null = null, cycleEnd: string | null = null) => ({ usedUsd, limitUsd, cycleStart: null, cycleEnd })
 
-test('presupuesto: sin tope no bloquea; con tope y consumo desconocido sí', () => {
+test('presupuesto: sin consumo verificado siempre bloquea; manda el menor de los dos límites', () => {
   const none = limitsFromEnv({})
-  assert.equal(launchBlockReason(none, evaluateBudget(none, null)), null)
+  assert.match(launchBlockReason(none, evaluateBudget(none, null)) ?? '', /No se pudo verificar/)
+  assert.match(launchBlockReason(none, evaluateBudget(none, usage(1))) ?? '', /No se pudo verificar/, 'sin ningún límite conocido')
+  assert.equal(launchBlockReason(none, evaluateBudget(none, usage(1, 5))), null)
+  assert.match(launchBlockReason(none, evaluateBudget(none, usage(5, 5))) ?? '', /límite de Apify de \$5/)
   const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
   assert.equal(evaluateBudget(four, usage(3.1)).status, 'ok')
   assert.equal(evaluateBudget(four, usage(3.2)).status, 'cerca')
   assert.equal(launchBlockReason(four, evaluateBudget(four, usage(3.99))), null)
   assert.match(launchBlockReason(four, evaluateBudget(four, usage(4))) ?? '', /tope mensual/)
-  assert.match(launchBlockReason(four, evaluateBudget(four, null)) ?? '', /consumo/)
+  assert.match(launchBlockReason(four, evaluateBudget(four, usage(3, 3))) ?? '', /límite de Apify/)
   const bad = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: 'cuatro' })
   assert.match(launchBlockReason(bad, evaluateBudget(bad, usage(0))) ?? '', /número válido/)
   const off = limitsFromEnv({ APIFY_LAUNCHES_DISABLED: '1' })
@@ -99,23 +102,11 @@ test('presupuesto: sin tope no bloquea; con tope y consumo desconocido sí', () 
 
 const VOLUME = { groups: 2, runs: 1, maxPosts: 18 }
 
-test('advertencia: compara el costo máximo con lo que queda (tope propio o límite de Apify)', () => {
-  const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
-  const run = (used: number, limit: number | null = 5) =>
-    budgetWarning({ mode: 'run', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(four, usage(used, limit)) })
-  assert.equal(run(3.8), null) // $0.126 cabe en $0.20
-  assert.match(run(3.9) ?? '', /hasta \$0\.13 y solo te quedan \$0\.10/)
-  // Sin tope propio manda el límite de Apify.
-  const none = limitsFromEnv({})
-  assert.match(budgetWarning({ mode: 'run', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(none, usage(4.95, 5)) }) ?? '', /\$0\.05/)
-  assert.equal(budgetWarning({ mode: 'run', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(none, null) }), null)
-})
-
 test('advertencia: las corridas programadas hasta la renovación', () => {
   const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
   const now = Date.parse('2026-12-28T00:00:00Z')
   const plan = (intervalMinutes: number) =>
-    budgetWarning({ mode: 'schedule', volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(four, usage(0, 5, '2027-01-27T00:00:00Z')), intervalMinutes, now })
+    budgetWarning({ volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(four, usage(0, 5, '2027-01-27T00:00:00Z')), intervalMinutes, now })
   assert.equal(plan(1440), null) // 30 × $0.126 = $3.78
   assert.match(plan(720) ?? '', /60 corridas.*\$7\.56.*unas 31/)
 })
@@ -139,7 +130,7 @@ test('corte automático: apagado por defecto, pausa solo al llegar al tope', asy
 
 test('corte automático: si Apify falla avisa y no lanza', async () => {
   const env = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4', APIFY_BUDGET_AUTOPAUSE: '1' })
-  assert.match((await enforceBudget(env, fakeApify({ fail: () => true }).control, 0.13)) ?? '', /sin verificar/)
+  assert.match((await enforceBudget(env, fakeApify({ fail: () => true }).control, 0.13)) ?? '', /No se pudo verificar.*NO se pudo pausar/)
   const noPut = fakeApify({ used: 5, fail: (m) => m === 'PUT' })
   assert.match((await enforceBudget(env, noPut.control, 0.13)) ?? '', /NO se pudo pausar/)
 })

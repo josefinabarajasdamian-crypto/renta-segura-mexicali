@@ -49,17 +49,23 @@ Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma c
 
 | Control | Cuándo actúa |
 |---|---|
-| Bloqueo | Tope alcanzado o consumo desconocido: no se lanza ni se activa |
-| Advertencia | Lo que queda puede no alcanzar, o un cambio de grupos, frecuencia o máximo rebasa el tope mensual |
-| Recuperación automática | Sin nadie que confirme: si no cabe entera, no se lanza |
+| Bloqueo, sin poder confirmar | Tope alcanzado; consumo que no se puede verificar; o costo máximo que no cabe entero en lo que queda |
+| Advertencia, se puede confirmar | Las corridas que faltan del ciclo pueden no caber, o un cambio de grupos, frecuencia o máximo rebasa el tope mensual |
+| Recuperación automática | Se comprueba otra vez con el bloqueo tomado: si otra corrida cerró el hueco o el grupo se pausó, no se paga |
 | Tope por corrida | Lo aplica Apify (`maxTotalChargeUsd`), también a las programadas |
-| Corte automático | Tras cada corrida, si se llegó al tope o la siguiente ya no cabe |
+| Corte automático | Tras cada corrida, si se llegó al tope, la siguiente ya no cabe o no se puede verificar el consumo |
+
+"Lo que queda" es el menor entre tu tope y el límite de Apify, menos lo consumido y menos el costo autorizado a corridas que siguen en curso.
 
 - Si una corrida se detiene por su tope, sus grupos no se dan por cubiertos.
 - Un lanzamiento sin respuesta nunca se repite: se busca entre las corridas nuevas y, si no aparece, se espera al webhook.
 - El corte nunca reactiva: al renovarse el ciclo hay que activar en el panel.
 - `APIFY_LAUNCHES_DISABLED=1` en Vercel frena los lanzamientos de la app, no el horario.
 - "Procesar pendientes" no gasta crédito de Apify.
+
+## Verificación
+
+**Diagnóstico de conexión** compara el proyecto con lo que hay de verdad en Apify (token, Actor, esquema, Task, webhook, horario y presupuesto). No escribe ni lanza nada, y funciona antes de inicializar.
 
 ## Concurrencia
 

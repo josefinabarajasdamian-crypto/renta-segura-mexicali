@@ -17,12 +17,12 @@ export async function POST(req: Request) {
   if (isPreview()) return NextResponse.json({ error: 'Las extracciones están deshabilitadas en las vistas previas.' }, { status: 409 })
   if (!supabaseAdmin) return NextResponse.json({ error: 'Falta configurar SUPABASE_SERVICE_ROLE_KEY.' }, { status: 500 })
   // Sin body también es válido: usa la ventana de la configuración.
-  const body = (await req.json().catch(() => null)) as { from?: string; to?: string; confirm?: boolean } | null
+  const body = (await req.json().catch(() => null)) as { from?: string; to?: string } | null
   const date = (v: unknown) => (typeof v === 'string' && DATE_RE.test(v) ? v : undefined)
   const from = date(body?.from)
   try {
     const { launch } = createControlCenter(supabaseAdmin, new URL(req.url).origin)
-    const r = await launchManual(launch, { from, to: date(body?.to), confirm: body?.confirm === true })
+    const r = await launchManual(launch, { from, to: date(body?.to) })
     const what = `hasta ${r.maxPosts} publicaciones, las más recientes${from ? ` desde ${from}` : ''}`
     return NextResponse.json({
       success: true,

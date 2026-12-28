@@ -35,8 +35,10 @@ create table if not exists public.apify_extraction_config (
   default_budget_usd numeric not null default 4 check (default_budget_usd > 0),
   auto_pause boolean not null default true,
   source_account_id uuid references public.apify_accounts (id),
-  -- Lo que tenía la Task al inicializar, para poder volver.
+  -- Copia de la Task, el horario y el webhook tal como estaban, para poder volver.
   initial_state jsonb,
+  -- Si se restauró esa copia, no se vuelve a sincronizar hasta que el operador active o cambie algo.
+  restored_at timestamptz,
   version integer not null default 1,
   verified_at timestamptz not null default now(),
   updated_by text,
@@ -147,6 +149,8 @@ update public.import_requests q set account_id = coalesce(
   (select r.account_id from public.apify_sync_runs r where r.apify_run_id = q.apify_run_id),
   (select a.id from public.apify_accounts a where a.is_original))
 where q.account_id is null;
+-- Costo máximo autorizado: mientras la corrida no termina, cuenta como gastado.
+alter table public.import_requests add column if not exists max_cost_usd numeric check (max_cost_usd >= 0);
 create index if not exists import_requests_account_idx on public.import_requests (account_id, created_at desc);
 
 -- Qué trajo cada corrida por grupo: [{group_key, extracted, new, updated, truncated}].
@@ -220,6 +224,21 @@ begin
   return query select r.id, r.kind, r.group_key from public.import_requests r where r.id = v_id;
 end $$;
 
+-- ¿La recuperación pedida sigue haciendo falta? Se pregunta con el bloqueo de
+-- operaciones tomado, justo antes de pagarla.
+create or replace function public.recovery_still_needed(p_request_id uuid) returns boolean
+language sql stable set search_path = '' as $$
+  select exists (
+    select 1 from public.import_requests q
+    join public.fb_group_checkpoints c on c.group_key = q.group_key and c.needs_recovery and not c.recovery_blocked
+    where q.id = p_request_id and q.kind = 'recovery' and q.status = 'launching' and q.apify_run_id is null
+      -- Una corrida posterior a la solicitud ya leyó ese grupo.
+      and coalesce(c.last_success_at, '-infinity') <= q.created_at
+      and exists (select 1 from public.fb_groups g where g.group_key = q.group_key and g.status = 'active' and g.deleted_at is null)
+      and not exists (select 1 from public.import_requests o where o.id <> q.id and o.kind = 'recovery' and o.group_key = q.group_key
+        and o.status in ('launching', 'linked') and o.completed_at is null and o.created_at > now() - interval '2 hours'))
+$$;
+
 -- ------------------------------------------------------------
 -- 4. Cambio de cuenta con cerco: exige tener el bloqueo vigente y que la activa
 -- siga siendo la que se comprobó. Un proceso rezagado no puede cambiarla.
@@ -258,6 +277,7 @@ begin
     'fb_group_history()',
     'begin_apify_sync_run(text,text,uuid)',
     'resolve_import_request(text,timestamptz,text,text[],uuid)',
+    'recovery_still_needed(uuid)',
     'switch_apify_account(uuid,uuid,text,text)'
   ] loop
     execute format('revoke all on function public.%s from public, anon, authenticated', fn);

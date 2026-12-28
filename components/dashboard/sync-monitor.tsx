@@ -70,6 +70,12 @@ async function runDiagnostics(): Promise<DiagLine[]> {
       detail: `${kind}: ${err instanceof ApiError ? err.message : describeFailure('network')}`,
     })
   }
+  try {
+    const { lines: apify } = await apiFetchJson<{ lines: DiagLine[] }>('/api/apify/accounts?verify=1', { timeoutMs: 45_000 })
+    lines.push(...apify)
+  } catch (err) {
+    lines.push({ label: 'Verificación de Apify', ok: false, detail: err instanceof ApiError ? err.message : 'no se pudo completar' })
+  }
   if (supabase) {
     const t1 = performance.now()
     const { error } = await supabase.from('properties').select('id', { count: 'exact' }).limit(0)

@@ -296,7 +296,7 @@ test('concurrencia: con otra operación en curso, todo lo que cambia o gasta esp
   w.holdLock(60_000)
   const busy = /otra operación de Apify en curso/
   await Promise.all(
-    [w.service.activateAndResume(id, GO), w.service.addGroup({ url: G3 }, 'op'), w.service.setInterval(12, true, 'op'), w.service.pauseActive(), w.service.remove(id), w.manual(GO), w.recover(O)].map((p) => assert.rejects(p, busy)),
+    [w.service.activateAndResume(id, GO), w.service.addGroup({ url: G3 }, 'op'), w.service.setInterval(12, true, 'op'), w.service.pauseActive(), w.service.remove(id), w.manual(), w.recover(O)].map((p) => assert.rejects(p, busy)),
   )
   // Si quien lo tenía murió, el bloqueo caduca y se puede seguir.
   w.holdLock(-1)
@@ -344,7 +344,7 @@ test('grupos: con todos en pausa se detiene la extracción y no se puede gastar'
   const r = await w.service.setGroupStatus('g:1529634007310057', 'paused', true)
   assert.match(r.message, /No quedan grupos activos/)
   assert.deepEqual(w.enabled(TOKEN_O), [false])
-  await assert.rejects(w.manual(GO), /No hay grupos/)
+  await assert.rejects(w.manual(), /No hay grupos/)
   await assert.rejects(w.service.activateAndResume(O, GO), /No hay grupos/)
   assert.match((await w.connect()).problems[0], /No hay grupos/)
 })
@@ -427,11 +427,16 @@ test('presupuesto: con el tope alcanzado, o sin confirmar la advertencia, no se 
   w.apify[TOKEN_B].used = 4
   await assert.rejects(w.service.activateAndResume(id, GO), /tope mensual/)
   untouched()
+  // No cabe ni una corrida: ni confirmando.
   w.apify[TOKEN_B].used = 3.95
+  await assert.rejects(w.service.activateAndResume(id, GO), (e: { code?: string }) => e.code === 'launch_blocked')
+  untouched()
+  // Cabe la siguiente, pero no las del resto del ciclo: se puede confirmar.
+  w.apify[TOKEN_B].used = 3.5
   await assert.rejects(w.service.activateAndResume(id, { confirm: false }), (e: { code?: string }) => e.code === 'budget_warning')
   untouched()
   w.ctl.fault = (u, _m, p) => (u === 'userB' && p === '/users/me/limits' ? 'antes' : undefined)
-  await assert.rejects(w.service.activateAndResume(id, GO), /No se activó|No se pudo consultar/)
+  await assert.rejects(w.service.activateAndResume(id, GO), /No se activó|No se pudo verificar/)
   untouched()
 })
 
@@ -442,14 +447,14 @@ test('extracción manual: grupos vigentes, tope de costo en Apify y solicitud li
   const [run] = w.apify[TOKEN_O].runs
   assert.deepEqual([r, run.cap, run.input.onlyPostsNewerThan, run.input.resultsLimit, run.input.startUrls.length], [{ started: 1, unknown: 0, maxPosts: 18 }, 0.17, '2026-12-20', 9, 2])
   assert.deepEqual(w.requests.map((q) => [q.accountId, q.status, q.runId]), [[O, 'linked', run.id]])
-  await assert.rejects(w.manual(GO), /Ya hay una extracción manual/)
+  await assert.rejects(w.manual(), /Ya hay una extracción manual/)
   assert.equal(w.apify[TOKEN_O].runs.length, 1)
 })
 
 test('extracción manual: doble clic simultáneo paga una sola corrida', async () => {
   const w = setup()
   w.apify[TOKEN_O].used = 0
-  await Promise.allSettled([w.manual(GO), w.manual(GO), w.manual(GO)])
+  await Promise.allSettled([w.manual(), w.manual(), w.manual()])
   assert.equal(w.apify[TOKEN_O].runs.length, 1)
 })
 
@@ -466,7 +471,7 @@ test('extracción manual: si Apify no contesta nunca se repite el pago', async (
   b.ctl.fault = (_u, m, p) => (m === 'POST' && p.endsWith('/runs') ? 'antes' : undefined)
   assert.deepEqual(await b.manual(), { started: 0, unknown: 1, maxPosts: 18 })
   assert.equal(b.requests[0].status, 'launching')
-  await assert.rejects(b.manual(GO), /en curso/)
+  await assert.rejects(b.manual(), /en curso/)
   // Rechazo claro (4xx): se marca fallida y se puede reintentar.
   const c = setup()
   c.apify[TOKEN_O].used = 0
@@ -477,15 +482,15 @@ test('extracción manual: si Apify no contesta nunca se repite el pago', async (
 
 test('extracción manual: bloqueada con tope alcanzado, consumo desconocido o sin webhook', async () => {
   const w = setup()
-  await assert.rejects(w.manual(GO), /tope mensual/)
+  await assert.rejects(w.manual(), /tope mensual/)
   w.apify[TOKEN_O].used = 3.95
-  await assert.rejects(w.manual(), (e: { code?: string }) => e.code === 'budget_warning')
+  await assert.rejects(w.manual(), /hasta \$0.13 y solo quedan \$0.05/)
   w.ctl.fault = (_u, _m, p) => (p === '/users/me/limits' ? 'antes' : undefined)
-  await assert.rejects(w.manual(GO), /No se pudo consultar el consumo/)
+  await assert.rejects(w.manual(), /No se pudo verificar el consumo/)
   w.ctl.fault = undefined
   w.apify[TOKEN_O].used = 0
   w.apify[TOKEN_O].webhooks.length = 0
-  await assert.rejects(w.manual(GO), /No se lanzó la extracción.*webhook/)
+  await assert.rejects(w.manual(), /No se lanzó la extracción.*webhook/)
   assert.deepEqual([w.apify[TOKEN_O].runs.length, w.requests.length], [0, 0])
 })
 
@@ -493,7 +498,7 @@ test('recuperación: solo la cuenta activa, solo si cabe entera, con tope y sin 
   const w = setup()
   const { id } = await w.connect()
   w.apify[TOKEN_O].used = 3.7
-  await assert.rejects(w.recover(O, 60), /puede costar hasta \$0.42/)
+  await assert.rejects(w.recover(O, 60), /[Pp]uede costar hasta \$0.42/)
   w.apify[TOKEN_O].used = 0
   assert.deepEqual(await w.recover(O, 60), { id: w.apify[TOKEN_O].runs[0].id })
   assert.equal(w.apify[TOKEN_O].runs[0].cap, 0.54)
@@ -555,4 +560,90 @@ test('plan: mismos grupos en otro orden no cambian nada; sin grupos activos no h
   assert.deepEqual(desiredState(a), desiredState({ config, groups: [g('g:a'), g('g:b')] }))
   assert.equal(desiredState({ config, groups: [g('g:a', 'paused')] }), null)
   assert.equal(runInputs(a).length, 1)
+})
+
+// ---------------------------------------------------------------- presupuesto estricto
+
+test('presupuesto estricto: manda el menor entre tu tope y el límite de Apify; sin verificar, no se gasta', async () => {
+  const w = setup()
+  await w.service.update(O, { budgetUsd: null, autoPause: false })
+  w.apify[TOKEN_O].used = 4.95 // sin tope propio, el límite de Apify es $5
+  await assert.rejects(w.manual(), /solo quedan \$0.05/)
+  w.apify[TOKEN_O].used = 5
+  await assert.rejects(w.manual(), /límite de Apify de \$5/)
+  w.apify[TOKEN_O].used = 0
+  w.ctl.fault = (_u, _m, p) => (p === '/users/me/limits' ? 'antes' : undefined)
+  await assert.rejects(w.manual(), /No se pudo verificar/)
+  assert.equal(w.apify[TOKEN_O].runs.length, 0)
+})
+
+test('presupuesto estricto: lo comprometido en corridas en curso cuenta como gastado', async () => {
+  const w = setup()
+  w.apify[TOKEN_O].used = 3.7
+  await w.manual() // autoriza $0.17
+  assert.equal(w.requests[0].max, 0.17)
+  w.requests[0].kind = 'recovery' // sigue en curso, pero no es manual
+  w.apify[TOKEN_O].used = 3.75
+  await assert.rejects(w.manual(), /descontando \$0.17 de corridas en curso/)
+  w.requests[0].done = true
+  await w.manual()
+  assert.equal(w.apify[TOKEN_O].runs.length, 2)
+})
+
+test('presupuesto estricto: el tope autorizado a Apify nunca pasa de lo que queda', async () => {
+  const w = setup()
+  w.apify[TOKEN_O].used = 3.87 // caben $0.126, pero no el margen ($0.17)
+  await w.manual()
+  assert.equal(w.apify[TOKEN_O].runs[0].cap, 0.13)
+})
+
+test('recuperación: si el hueco se cerró mientras se esperaba el bloqueo, no se paga', async () => {
+  const w = setup()
+  await w.connect()
+  w.apify[TOKEN_O].used = 0
+  w.ctl.gapOpen = false
+  await assert.rejects(w.recover(O), /ya no necesita/)
+  w.ctl.gapOpen = true
+  await w.manual()
+  await assert.rejects(w.recover(O), /en curso que puede cubrirlo/)
+  assert.equal(w.apify[TOKEN_O].runs.length, 1)
+})
+
+// ---------------------------------------------------------------- respaldo y verificación
+
+test('respaldo: guarda todo sin secretos y la restauración devuelve Apify a su estado original, en pausa', async () => {
+  const w = setup()
+  const before = structuredClone({ t: w.apify[TOKEN_O].tasks[0], s: w.apify[TOKEN_O].schedules[0] })
+  w.apify[TOKEN_O].webhooks[0].headersTemplate = '{"x-apify-secret":"secO"}'
+  await w.service.maintain()
+  await w.service.updateGroup('g:rentas', { limit: 20, confirm: true })
+  await w.service.setInterval(12, true, 'op')
+  const saved = JSON.stringify(w.db.initial)
+  assert.ok(saved.includes('"omitted_input_fields":["cookies"]') && saved.includes('"had_headers":true'))
+  assert.ok(!saved.includes('secO') && !saved.includes('no-debe-copiarse'))
+  await w.service.restoreBackup()
+  const { tasks: [t], schedules: [s] } = w.apify[TOKEN_O]
+  assert.deepEqual(t.input, before.t.input)
+  assert.deepEqual(t.options, { ...before.t.options, maxTotalChargeUsd: null })
+  assert.deepEqual([s.cronExpression, s.timezone, s.actions, s.isEnabled], [before.s.cronExpression, before.s.timezone, before.s.actions, false])
+  // El mantenimiento no la vuelve a pisar; activar sí retoma el control.
+  await w.service.maintain()
+  assert.equal(s.cronExpression, '0 0 * * *')
+  assert.equal((await w.service.list())[0].needsAttention, false)
+  w.apify[TOKEN_O].used = 0
+  await w.service.activateAndResume(O, GO)
+  assert.equal(s.cronExpression, '0 */12 * * *')
+})
+
+test('verificación en seco: revisa todo sin escribir en Apify ni en la base', async () => {
+  const w = setup()
+  w.apify[TOKEN_O].schedules[0].isEnabled = false
+  const rows = structuredClone(w.rows)
+  const lines = await w.service.verify()
+  const of = (l: string) => lines.find((x) => x.label.startsWith(l))
+  assert.match(of('Configuración')?.detail ?? '', /2 grupos, máximo 9, ventana 1500 minutes, horario 0 0/)
+  assert.deepEqual([of('Actor')?.ok, of('Extracción')?.detail, of('Task')?.ok], [true, 'en pausa', false], 'aún difieren los enlaces y el tope')
+  assert.deepEqual([w.log, w.db.project, w.rows], [[], null, rows])
+  await w.service.maintain()
+  assert.ok((await w.service.verify()).every((l) => l.ok))
 })

@@ -14,18 +14,20 @@ export function createControlCenter(admin: SupabaseClient, origin = '') {
   // El webhook debe apuntar al dominio estable, no al de un despliegue.
   const production = process.env.VERCEL_PROJECT_PRODUCTION_URL
   const usdPerPost = () => loadUsdPerPost(admin)
+  const requests = createLaunchRequests(admin)
   const accounts = createAccountService({
     store,
     env: process.env,
     baseUrl: production ? `https://${production}` : origin,
     newSecret: () => randomBytes(32).toString('hex'),
     usdPerPost,
+    committedUsd: (id) => requests.committedUsd(id),
   })
   const launch = {
     lock: store,
     activeAccount: () => loadAccount(store, 'active'),
     resolveTaskId: (a: { token: string; taskId: string }) => resolveApifyTaskId(a.token, a.taskId),
-    requests: createLaunchRequests(admin),
+    requests,
     usdPerPost,
     project: () => accounts.project(),
     assertDeliverable: accounts.assertDeliverable,

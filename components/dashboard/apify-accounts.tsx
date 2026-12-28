@@ -439,6 +439,21 @@ export function ApifyAccounts({
               ),
             )}
 
+            <button
+              type="button"
+              className="text-muted-foreground underline disabled:opacity-50"
+              disabled={locked}
+              onClick={() =>
+                send(
+                  'restore',
+                  { action: 'restore' },
+                  '¿Devolver la Task principal de Apify a su configuración original? Queda en pausa y deja de sincronizarse hasta que actives una cuenta o cambies un grupo.',
+                )
+              }
+            >
+              Restaurar la configuración original de Apify
+            </button>
+
             {data.history.length > 0 && (
               <div>
                 <h4 className="mb-1 font-semibold uppercase tracking-wide text-muted-foreground">Historial por cuenta</h4>

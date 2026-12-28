@@ -10,7 +10,7 @@ import {
   isIntervalHours, isResultsLimit, launchBlockReason, maxMonthlyCostUsd, remainingUsd, windowMinutesForInterval, type FetchLike, type MonthlyUsage,
 } from './control.ts'
 import { OPS_LOCK, withOpsLock } from './ops-lock.ts'
-import { activeGroups, desiredState, groupLimit, inputErrors, MAX_DISTINCT_LIMITS, parseGroupUrl, pickSchemaFields, projectVolume, runInputs, withInterval, type FbGroup, type Project } from './project.ts'
+import { activeGroups, type InputSchema, desiredState, groupLimit, inputErrors, MAX_DISTINCT_LIMITS, parseGroupUrl, pickSchemaFields, projectVolume, runInputs, withInterval, type FbGroup, type Project } from './project.ts'
 import { applyDesired, ensureTask, ensureWebhook, findTask, inspect, loadActorSchema, readIdentity, validateInputs, webhookProblem, webhookUrl } from './provision.ts'
 
 export interface ServiceDeps {
@@ -22,6 +22,15 @@ export interface ServiceDeps {
   fetchImpl?: FetchLike
   /** Costo medido por publicación. */
   usdPerPost: () => Promise<number>
+  /** Costo máximo de corridas en curso de esa cuenta. */
+  committedUsd: (accountId: string) => Promise<number>
+}
+
+/** Una comprobación de la verificación en seco. */
+export interface VerifyLine {
+  label: string
+  ok: boolean
+  detail: string
 }
 
 export interface AccountView {
@@ -116,7 +125,7 @@ const HOUR = 3_600_000
 /** Reintentos automáticos de una preparación fallida; después espera al operador. */
 const MAX_AUTO_ATTEMPTS = 5
 
-export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl, usdPerPost }: ServiceDeps) {
+export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl, usdPerPost, committedUsd }: ServiceDeps) {
   const call = (token: string, timeoutMs = 25_000) => createApifyCall(token, { fetchImpl, timeoutMs })
   const controlFor = (token: string, taskId: string, timeoutMs = 25_000) => createApifyControl(token, taskId, { fetchImpl, timeoutMs })
   const locked = <T>(work: (holder: string) => Promise<T>) => withOpsLock(store, work)
@@ -198,7 +207,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     return {
       sourceAccountId,
       groups: unique,
-      initialState: { input: pickSchemaFields(schema, raw), options: task.options ?? {}, cron: schedules[0].cron, timezone: schedules[0].timezone },
+      initialState: await backupOf(api, task.id, schedules[0].id, schema, raw),
       config: {
         actor_id: task.actId,
         input,
@@ -207,6 +216,28 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         timezone: schedules[0].timezone ?? 'America/Tijuana',
         default_budget_usd: await proposedBudget(await store.list()),
       },
+    }
+  }
+
+  /**
+   * Copia completa de la Task, su horario y sus webhooks. Sin secretos: de los
+   * campos ajenos al esquema y de las cabeceras del webhook solo se anota que existían.
+   */
+  async function backupOf(api: ReturnType<typeof call>, taskId: string, scheduleId: string, schema: InputSchema, raw: Record<string, unknown>) {
+    const [task, schedule, hooks] = await Promise.all([
+      api<{ data?: Record<string, unknown> }>(`/actor-tasks/${encodeURIComponent(taskId)}`),
+      api<{ data?: Record<string, unknown> }>(`/schedules/${encodeURIComponent(scheduleId)}`),
+      api<{ data?: { items?: Array<Record<string, unknown>> } }>('/webhooks?limit=1000&desc=true'),
+    ])
+    const input = pickSchemaFields(schema, raw)
+    const { input: _embedded, ...taskFields } = task.data ?? {}
+    return {
+      taken_at: new Date().toISOString(),
+      task: taskFields,
+      input,
+      omitted_input_fields: Object.keys(raw).filter((k) => !(k in input)),
+      schedule: schedule.data ?? {},
+      webhooks: (hooks.data?.items ?? []).map(({ headersTemplate, ...w }) => ({ ...w, had_headers: Boolean(headersTemplate) })),
     }
   }
 
@@ -233,7 +264,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       await control.setEnabled(false)
       done.push('horario en pausa: no hay grupos activos')
     }
-    await store.update(row.id, { synced_version: p.config.version })
+    if (p.config.restored_at) await store.setRestored(false)
+    await store.update(row.id, { synced_version: (await store.project())?.config.version ?? p.config.version })
     return done
   }
 
@@ -310,7 +342,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         await ensureWebhook(api, taskId, webhookUrl(baseUrl, id), secrets.webhookSecret, created)
         await mark({ setup_step: 'horario' })
         await applyDesired(api, controlFor(secrets.token, taskId), taskId, desired, created)
-        await store.update(id, { synced_version: p.config.version })
+        if (p.config.restored_at) await store.setRestored(false)
+        await store.update(id, { synced_version: (await store.project())?.config.version ?? p.config.version })
       }
       await mark({ setup_step: 'verificación' })
       const verified = await check(id)
@@ -369,13 +402,12 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     const control = controlFor(account.token, await realTaskId(account), 40_000)
     const p = await project()
     await assertBudget({
-      mode: 'schedule',
       limits: account.limits,
       control,
       volume: projectVolume(p),
       usdPerPost: await usdPerPost(),
-      intervalMinutes: intervalMinutesFromCron(p.config.cron),
-      confirmed: o.confirm,
+      committedUsd: await committedUsd(row.id),
+      schedule: { intervalMinutes: intervalMinutesFromCron(p.config.cron), confirmed: o.confirm },
     })
     if (!row.is_active) await switchTo(row, rows, holder)
     try {
@@ -432,7 +464,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       throw new ControlError(`No se pudo comprobar el presupuesto (${explain(err)}). Intenta de nuevo.`, 502)
     })
     if (!schedules.some((s) => s.enabled)) return
-    const warning = budgetWarning({ mode: 'schedule', volume: projectVolume(after), usdPerPost: price, budget: evaluateBudget(account.limits, usage), intervalMinutes: minutes(after) })
+    const warning = budgetWarning({ volume: projectVolume(after), usdPerPost: price, budget: evaluateBudget(account.limits, usage), intervalMinutes: minutes(after) })
     if (warning) throw new ControlError(warning, 409, undefined, 'budget_warning')
   }
 
@@ -606,6 +638,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       locked(async (): Promise<{ message: string | null }> => {
         const p = await project()
         const notes: string[] = []
+        // Tras restaurar la copia original, nada se sincroniza hasta que lo pida el operador.
+        if (p.config.restored_at) return { message: null }
         for (const row of await store.list()) {
           const broken = row.setup_status !== 'ready'
           if (broken && (row.setup_attempts ?? 0) >= MAX_AUTO_ATTEMPTS) continue
@@ -622,6 +656,78 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
           else if (r.created.length > 0) notes.push(`"${row.label}": se actualizó ${r.created.join(', ')}.`)
         }
         return { message: notes.join(' ') || null }
+      }),
+
+    /**
+     * Verificación en seco: compara el proyecto con lo que hay de verdad en Apify y
+     * valida la configuración. No escribe en Apify ni en la base, ni lanza nada.
+     */
+    async verify(): Promise<VerifyLine[]> {
+      const lines: VerifyLine[] = []
+      const step = async (label: string, work: () => Promise<string>) => {
+        try {
+          lines.push({ label, ok: true, detail: await work() })
+        } catch (err) {
+          lines.push({ label, ok: false, detail: explain(err) })
+        }
+      }
+      const row = (await store.list()).find((r) => r.is_active)
+      if (!row) return [{ label: 'Cuenta activa', ok: false, detail: 'no hay ninguna' }]
+      const account = await resolve(row)
+      if (!account.ready) return [{ label: `Cuenta "${row.label}"`, ok: false, detail: account.problems.join(', ') }]
+      const api = call(account.token)
+      await step(`Cuenta "${row.label}"`, async () => `token válido, usuario ${(await readIdentity(api)).username}`)
+      let p = await store.project()
+      await step('Configuración del proyecto', async () => {
+        if (p) return `versión ${p.config.version} en Supabase, ${activeGroups(p).length} grupos activos`
+        const found = await readExisting(account, row.id)
+        p = { config: { ...found.config, version: 0, restored_at: null }, groups: found.groups.map((g) => ({ group_key: g.key, url: g.url, name: null, status: 'active', results_limit: null })) }
+        return `aún sin guardar; se tomará de la Task: ${found.groups.length} grupos, máximo ${found.config.input.resultsLimit}, ventana ${found.config.input.onlyPostsNewerThan}, horario ${found.config.cron}`
+      })
+      if (!p) return lines
+      const plan = p
+      await step('Actor y esquema oficial', async () => {
+        await validateInputs(api, plan.config.actor_id, runInputs(plan))
+        return 'disponible, con permisos limitados, y acepta la configuración'
+      })
+      const taskId = await realTaskId(account).catch(() => account.taskId)
+      const control = controlFor(account.token, taskId)
+      await step('Task, webhook y horario', async () => {
+        const problems = await inspect(api, control, { taskId, actorId: plan.config.actor_id, desired: desiredState(plan), webhookUrl: row.is_original ? null : webhookUrl(baseUrl, row.id) })
+        if (problems.length > 0) throw new ControlError(problems.join(' '))
+        return 'coinciden con Renta Segura'
+      })
+      await step('Extracción programada en Apify', async () => ((await control.listTaskSchedules()).some((s) => s.enabled) ? 'encendida' : 'en pausa'))
+      await step('Presupuesto', async () => {
+        const budget = evaluateBudget(account.limits, await control.monthlyUsage())
+        const committed = await committedUsd(row.id)
+        return `consumo $${budget.usage?.usedUsd.toFixed(2)}, quedan $${(remainingUsd(budget) ?? 0).toFixed(2)}${committed > 0 ? ` menos $${committed.toFixed(2)} en curso` : ''}; un ciclo de corridas cuesta hasta $${(projectVolume(plan).maxPosts * (await usdPerPost())).toFixed(2)}`
+      })
+      return lines
+    },
+
+    /**
+     * Devuelve la Task y el horario de donde salió la configuración a como estaban
+     * al inicializar, EN PAUSA, y deja de sincronizar hasta que el operador active
+     * o cambie algo.
+     */
+    restoreBackup: () =>
+      locked(async (): Promise<{ message: string }> => {
+        const backup = await store.backup()
+        if (!backup?.sourceAccountId) throw new ControlError('No hay una copia que restaurar.')
+        const { row } = await find(backup.sourceAccountId)
+        const account = await resolve(row)
+        if (!account.ready) throw new ControlError(`"${row.label}" no está lista: ${account.problems.join(', ')}`)
+        const api = call(account.token)
+        const { task, input, schedule } = backup.state as { task: { id: string; options?: Record<string, unknown> }; input: Record<string, unknown>; schedule: Record<string, unknown> & { id: string } }
+        const control = controlFor(account.token, task.id)
+        if ((await control.listTaskSchedules()).some((s) => s.enabled)) await control.setEnabled(false)
+        const path = `/actor-tasks/${encodeURIComponent(task.id)}`
+        await api(`${path}/input`, 'PUT', input)
+        await api(path, 'PUT', { options: { maxTotalChargeUsd: null, ...(task.options ?? {}) } })
+        await api(`/schedules/${encodeURIComponent(schedule.id)}`, 'PUT', { cronExpression: schedule.cronExpression, timezone: schedule.timezone, actions: schedule.actions, isEnabled: false })
+        await store.setRestored(true)
+        return { message: `Configuración original de "${row.label}" restaurada en Apify, en pausa. Los grupos de Renta Segura no cambian.` }
       }),
 
     // ---- Configuración general y grupos ------------------------------------
@@ -719,7 +825,9 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     /** Todas las cuentas con su consumo al momento. Nunca incluye credenciales. */
     async list(): Promise<AccountView[]> {
       const rows = await store.list()
-      const version = (await store.project().catch(() => null))?.config.version ?? null
+      const saved = (await store.project().catch(() => null))?.config
+      const version = saved?.version ?? null
+      const restored = Boolean(saved?.restored_at)
       return Promise.all(
         rows.map(async (row): Promise<AccountView> => {
           const account = await resolve(row).catch(() => null)
@@ -773,7 +881,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
             blocked: launchBlockReason(limits, evaluateBudget(limits, live)),
             needsAttention:
               (row.setup_status !== 'ready' && (row.setup_attempts ?? 0) < MAX_AUTO_ATTEMPTS) ||
-              (row.is_active && (version === null || row.synced_version !== version || Date.now() - Date.parse(row.last_checked_at ?? '1970-01-01') > 24 * HOUR)),
+              (row.is_active && !restored && (version === null || row.synced_version !== version || Date.now() - Date.parse(row.last_checked_at ?? '1970-01-01') > 24 * HOUR)),
           }
         }),
       )

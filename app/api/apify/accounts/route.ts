@@ -17,6 +17,8 @@ export async function GET(req: Request) {
   if (!supabaseAdmin) return NextResponse.json(NO_ADMIN, { status: 500 })
   const { store, accounts } = createControlCenter(supabaseAdmin, new URL(req.url).origin)
   try {
+    // Verificación en seco: solo lee, por eso también funciona en vistas previas.
+    if (new URL(req.url).searchParams.has('verify')) return NextResponse.json({ lines: await accounts.verify() })
     const [list, history] = await Promise.all([accounts.list(), store.history()])
     return NextResponse.json({
       accounts: list,
@@ -38,7 +40,7 @@ export async function POST(req: Request) {
   const body = (await req.json().catch(() => null)) as Record<string, unknown> | null
   const action = body?.action
   const id = typeof body?.id === 'string' && UUID.test(body.id) ? body.id : null
-  if (!body || (action !== 'connect' && action !== 'maintain' && !id)) return NextResponse.json({ error: 'Solicitud no válida' }, { status: 400 })
+  if (!body || (!['connect', 'maintain', 'restore'].includes(String(action)) && !id)) return NextResponse.json({ error: 'Solicitud no válida' }, { status: 400 })
 
   try {
     let result: { message: string | null; ok?: boolean; id?: string; nextRunAt?: string | null }
@@ -53,6 +55,9 @@ export async function POST(req: Request) {
       }
       case 'maintain':
         result = await accounts.maintain()
+        break
+      case 'restore':
+        result = await accounts.restoreBackup()
         break
       case 'update':
         await accounts.update(id as string, body)

@@ -54,7 +54,7 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
     [TOKEN_C]: empty('userC'),
   }
   const actor: Json = { id: 'actor1', isPublic: true, actorPermissionLevel: 'LIMITED_PERMISSIONS' }
-  const ctl = { fault: o.fault, seq: 0 }
+  const ctl = { fault: o.fault, seq: 0, gapOpen: true }
   const log: string[] = []
 
   const fetchImpl = async (url: string, init: RequestInit = {}) => {
@@ -120,7 +120,7 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
   }
   const rows: AccountRow[] = [{ ...blank, id: O, label: 'Cuenta principal', is_original: true, is_active: true }]
   const vault = new Map<string, Secrets>()
-  const db: { project: Project | null; deleted: Map<string, FbGroup>; initial: unknown; steps: string[] } = { project: null, deleted: new Map(), initial: null, steps: [] }
+  const db: { project: Project | null; source: string | null; deleted: Map<string, FbGroup>; initial: unknown; steps: string[] } = { project: null, source: null, deleted: new Map(), initial: null, steps: [] }
   const locks = new Map<string, { holder: string; expires: number }>()
   const get = (id: string) => rows.find((r) => r.id === id) as AccountRow
   const bump = () => db.project && (db.project.config.version += 1)
@@ -161,8 +161,11 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
     initProject: async (p) => {
       if (db.project) return
       db.initial = p.initialState
-      db.project = { config: { ...structuredClone(p.config), version: 1 }, groups: p.groups.map((g) => ({ group_key: g.key, url: g.url, name: null, status: 'active', results_limit: null })) }
+      db.source = p.sourceAccountId
+      db.project = { config: { ...structuredClone(p.config), version: 1, restored_at: null }, groups: p.groups.map((g) => ({ group_key: g.key, url: g.url, name: null, status: 'active', results_limit: null })) }
     },
+    backup: async () => (db.initial ? { sourceAccountId: db.source, state: structuredClone(db.initial) as Json } : null),
+    setRestored: async (on) => void (((db.project as Project).config.restored_at = on ? 'hoy' : null), bump()),
     updateConfig: async (patch) => void (Object.assign((db.project as Project).config, structuredClone(patch)), bump()),
     putGroup: async (g) => {
       const p = db.project as Project
@@ -177,19 +180,22 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
     },
     groupHistory: async () => [],
   }
-  const service = createAccountService({ store, env: ENV, baseUrl: 'https://renta/', newSecret: () => 'secreto-nuevo', fetchImpl, usdPerPost: async () => 0.007 })
+  const service = createAccountService({ store, env: ENV, baseUrl: 'https://renta/', newSecret: () => 'secreto-nuevo', fetchImpl, usdPerPost: async () => 0.007, committedUsd: async (id) => launchRequests.committedUsd(id) })
   const connect = (token = TOKEN_B, over: Json = {}) => service.connect({ token, authorized: true, ...over }, 'op@x.com')
 
   // ---- Lanzamientos ----
-  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean }> = []
+  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean; max?: number }> = []
   const launchRequests: LaunchRequests = {
     create: async (r) => {
-      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input })
+      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input, max: r.maxCostUsd })
       return `req${requests.length}`
     },
     link: async (id, runId) => void Object.assign(requests.find((r) => r.id === id) as object, { status: 'linked', runId }),
     fail: async (id) => void Object.assign(requests.find((r) => r.id === id) as object, { status: 'failed' }),
     manualInProgress: async () => requests.some((r) => r.kind === 'manual' && r.status !== 'failed' && !r.done),
+    committedUsd: async (accountId, except) => requests.filter((r) => r.accountId === accountId && r.id !== except && r.status !== 'failed' && !r.done).reduce((n, r) => n + (r.max ?? 0), 0),
+    recoveryStillNeeded: async () => ctl.gapOpen,
+    setMaxCost: async (id, usd) => void Object.assign(requests.find((r) => r.id === id) ?? {}, { max: usd }),
   }
   const deps = {
     lock: store, activeAccount: () => loadAccount(store, 'active', ENV), resolveTaskId: async (a: { taskId: string }) => a.taskId, requests: launchRequests,
@@ -197,8 +203,8 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
   }
   return {
     apify, actor, ctl, log, rows, vault, db, locks, store, service, connect, get, requests,
-    manual: (over: { from?: string; confirm?: boolean } = {}) => launchManual(deps, { confirm: false, ...over }),
-    recover: (accountId: string, limit = 60) => launchRecovery(deps, accountId, { startUrls: [{ url: G1 }], resultsLimit: limit, onlyPostsNewerThan: '2026-12-27' }),
+    manual: (over: { from?: string } = {}) => launchManual(deps, over),
+    recover: (accountId: string, limit = 60) => launchRecovery(deps, accountId, 'req-rec', { startUrls: [{ url: G1 }], resultsLimit: limit, onlyPostsNewerThan: '2026-12-27' }),
     enabled: (token: string) => apify[token].schedules.map((s) => s.isEnabled),
     holdLock: (ms: number) => locks.set(OPS_LOCK, { holder: 'otro', expires: Date.now() + ms }),
   }

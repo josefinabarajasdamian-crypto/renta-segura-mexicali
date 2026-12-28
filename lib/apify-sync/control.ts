@@ -137,7 +137,7 @@ export interface MonthlyUsage {
 }
 
 export interface BudgetState {
-  status: 'sin_tope' | 'ok' | 'cerca' | 'excedido' | 'desconocido' | 'invalido'
+  status: 'ok' | 'cerca' | 'excedido' | 'desconocido' | 'invalido'
   budgetUsd: number | null
   usage: MonthlyUsage | null
   autoPause: boolean
@@ -153,27 +153,33 @@ export function defaultBudgetUsd(accounts: ReadonlyArray<{ isActive: boolean; is
   return accounts.find((a) => a.isActive)?.budgetUsd ?? accounts.find((a) => a.isOriginal)?.budgetUsd ?? DEFAULT_BUDGET_USD
 }
 
+/**
+ * El tope efectivo es el menor entre el tuyo y el límite que Apify aplica a la
+ * cuenta. Sin consumo verificado, o sin ningún límite conocido, el estado es
+ * 'desconocido': no se puede asegurar que un gasto quepa.
+ */
 export function evaluateBudget(limits: Limits, usage: MonthlyUsage | null): BudgetState {
   const { budgetUsd, autoPause } = limits
   const base = { usage, autoPause, budgetUsd }
   if (limits.invalid) return { ...base, status: 'invalido' }
-  if (budgetUsd === null) return { ...base, status: 'sin_tope' }
-  if (!usage) return { ...base, status: 'desconocido' }
-  const status = usage.usedUsd >= budgetUsd ? 'excedido' : usage.usedUsd >= budgetUsd * NEAR ? 'cerca' : 'ok'
+  const caps = [budgetUsd, usage?.limitUsd ?? null].filter((n): n is number => n !== null)
+  if (!usage || caps.length === 0) return { ...base, status: 'desconocido' }
+  const cap = Math.min(...caps)
+  const status = usage.usedUsd >= cap ? 'excedido' : usage.usedUsd >= cap * NEAR ? 'cerca' : 'ok'
   return { ...base, status }
 }
 
 /**
  * Motivo por el que NO se debe lanzar una corrida de pago, o null si se puede.
- * Con tope definido y consumo desconocido se bloquea: mejor no gastar a ciegas.
+ * Si el consumo no se puede verificar se bloquea siempre: nunca se gasta a ciegas.
  */
 export function launchBlockReason(limits: Limits, budget: BudgetState): string | null {
   if (limits.launchesDisabled) return 'Los lanzamientos están pausados (APIFY_LAUNCHES_DISABLED=1).'
   switch (budget.status) {
     case 'excedido':
-      return `Se alcanzó el tope mensual de $${budget.budgetUsd} USD (consumo: $${budget.usage?.usedUsd.toFixed(2)}).`
+      return `Se alcanzó el ${budget.budgetUsd !== null && (budget.usage?.limitUsd == null || budget.budgetUsd <= budget.usage.limitUsd) ? `tope mensual de $${budget.budgetUsd}` : `límite de Apify de $${budget.usage?.limitUsd}`} USD (consumo: $${budget.usage?.usedUsd.toFixed(2)}).`
     case 'desconocido':
-      return 'No se pudo consultar el consumo de Apify y hay un tope definido. Intenta de nuevo.'
+      return 'No se pudo verificar el consumo de Apify, así que no se gasta nada. Intenta de nuevo.'
     case 'invalido':
       return 'APIFY_MONTHLY_BUDGET_USD no es un número válido.'
     default:
@@ -191,11 +197,10 @@ export function remainingUsd(budget: BudgetState): number | null {
 const usd = (n: number) => `$${n.toFixed(2)}`
 
 /**
- * Advertencia (no bloqueo) si una corrida, o las que quedan del ciclo, pueden
+ * Advertencia (no bloqueo): las corridas programadas que faltan del ciclo pueden
  * superar lo disponible. Usa el costo MÁXIMO: lo normal es gastar menos.
  */
 export function budgetWarning(o: {
-  mode: 'run' | 'schedule'
   volume: Volume | null
   usdPerPost: number
   budget: BudgetState
@@ -203,11 +208,8 @@ export function budgetWarning(o: {
   now?: number
 }): string | null {
   const left = remainingUsd(o.budget)
-  if (left === null) return null
   const perRun = maxRunCostUsd(o.volume, o.usdPerPost)
-  if (perRun === null) return null
-  if (perRun > left) return `Una corrida puede costar hasta ${usd(perRun)} y solo te quedan ${usd(left)} en este ciclo.`
-  if (o.mode === 'run' || !o.intervalMinutes || !o.budget.usage?.cycleEnd) return null
+  if (left === null || perRun === null || !o.intervalMinutes || !o.budget.usage?.cycleEnd) return null
   const runs = Math.ceil((Date.parse(o.budget.usage.cycleEnd) - (o.now ?? Date.now())) / (o.intervalMinutes * 60_000))
   if (!(runs > 0) || perRun * runs <= left) return null
   return `Hasta que se renueve el ciclo faltan ${runs} corridas, que pueden costar hasta ${usd(perRun * runs)}. Te quedan ${usd(left)}: alcanza para unas ${Math.floor(left / perRun)}.`
@@ -258,7 +260,8 @@ export function createApifyCall(token: string, opts: { fetchImpl?: FetchLike; ti
     let res: Response | null = null
     for (let attempt = 0; ; attempt++) {
       res = await send().catch(() => {
-        if (method === 'POST' || attempt >= 2 || signal.aborted) throw new ControlError(`Sin respuesta de Apify en ${method} ${path.split('?')[0]}`, 502, NO_RESPONSE)
+        if (method === 'POST' || attempt >= 2 || signal.aborted)
+          throw new ControlError(`Sin respuesta de Apify en ${method} ${path.split('?')[0]}`, 502, NO_RESPONSE)
         return null
       })
       const transient = res === null || res.status === 429 || res.status >= 500
@@ -276,11 +279,7 @@ export function createApifyCall(token: string, opts: { fetchImpl?: FetchLike; ti
   }
 }
 
-export function createApifyControl(
-  token: string,
-  taskId: string,
-  opts: { fetchImpl?: FetchLike; timeoutMs?: number } = {},
-): ApifyControl {
+export function createApifyControl(token: string, taskId: string, opts: { fetchImpl?: FetchLike; timeoutMs?: number } = {}): ApifyControl {
   const call = createApifyCall(token, opts)
 
   type RawSchedule = {
@@ -300,9 +299,7 @@ export function createApifyControl(
     const found: TaskSchedule[] = []
     // Un detalle que falle aborta todo: omitirlo haría creer que se pausó todo.
     for (let i = 0; i < ids.length; i += 10) {
-      const details = await Promise.all(
-        ids.slice(i, i + 10).map((id) => call<{ data: RawSchedule }>(`/schedules/${encodeURIComponent(id)}`)),
-      )
+      const details = await Promise.all(ids.slice(i, i + 10).map((id) => call<{ data: RawSchedule }>(`/schedules/${encodeURIComponent(id)}`)))
       for (const { data: s } of details) {
         const own = (s.actions ?? []).filter((a) => a.actorTaskId === taskId)
         if (own.length === 0) continue
@@ -324,9 +321,7 @@ export function createApifyControl(
   function refuseShared(schedules: TaskSchedule[]) {
     const shared = schedules.filter((s) => s.shared)
     if (shared.length > 0) {
-      throw new ControlError(
-        `El Schedule "${shared[0].name}" también ejecuta otras Tasks. No se modificó nada; ajústalo en Apify.`,
-      )
+      throw new ControlError(`El Schedule "${shared[0].name}" también ejecuta otras Tasks. No se modificó nada; ajústalo en Apify.`)
     }
   }
 
@@ -382,44 +377,58 @@ export function createApifyControl(
 }
 
 /**
- * Control común a todo lo que gasta: bloquea si ya se llegó al tope (o no se
- * sabe) y pide confirmación (code budget_warning) si lo que queda puede no
- * alcanzar. `strict` (sin nadie que confirme) convierte la advertencia en bloqueo.
+ * Control estricto de todo lo que gasta. Bloquea, sin posibilidad de confirmar,
+ * si se llegó al tope, si el consumo no se puede verificar o si el costo máximo
+ * no cabe entero en lo que queda, descontando lo comprometido en corridas que
+ * aún no aparecen en el consumo. En un horario, además, pide confirmación si las
+ * corridas del resto del ciclo podrían no caber.
  */
 export async function assertBudget(o: {
-  mode: 'run' | 'schedule'
   limits: Limits
   control: Pick<ApifyControl, 'monthlyUsage'>
   volume: Volume
   usdPerPost: number
-  intervalMinutes?: number | null
-  confirmed?: boolean
-  strict?: boolean
-}): Promise<BudgetState> {
+  /** Costo máximo de corridas lanzadas que siguen en curso. */
+  committedUsd: number
+  /** Solo para un horario. */
+  schedule?: { intervalMinutes: number | null; confirmed: boolean }
+}): Promise<{ leftUsd: number }> {
   const budget = evaluateBudget(o.limits, await o.control.monthlyUsage().catch(() => null))
   const blocked = launchBlockReason(o.limits, budget)
   if (blocked) throw new ControlError(blocked, 409, undefined, 'launch_blocked')
-  if (o.confirmed && !o.strict) return budget
-  const warning = budgetWarning({ mode: o.mode, volume: o.volume, usdPerPost: o.usdPerPost, budget, intervalMinutes: o.intervalMinutes })
-  if (warning) throw new ControlError(warning, 409, undefined, o.strict ? 'launch_blocked' : 'budget_warning')
-  return budget
+  const left = (remainingUsd(budget) ?? 0) - o.committedUsd
+  const max = maxRunCostUsd(o.volume, o.usdPerPost) ?? 0
+  if (max > left) {
+    const pending = o.committedUsd > 0 ? ` (descontando ${usd(o.committedUsd)} de corridas en curso)` : ''
+    throw new ControlError(
+      `Puede costar hasta ${usd(max)} y solo quedan ${usd(Math.max(0, left))}${pending}. No se lanzó nada.`,
+      409,
+      undefined,
+      'launch_blocked',
+    )
+  }
+  if (o.schedule && !o.schedule.confirmed) {
+    const warning = budgetWarning({ volume: o.volume, usdPerPost: o.usdPerPost, budget, intervalMinutes: o.schedule.intervalMinutes })
+    if (warning) throw new ControlError(warning, 409, undefined, 'budget_warning')
+  }
+  return { leftUsd: left }
 }
 
 /**
  * Corte automático (opcional). Se llama tras cada webhook: pausa al llegar al
- * tope o si la SIGUIENTE corrida podría rebasarlo. Nunca reactiva nada y nunca
- * lanza: devuelve el aviso a registrar, o null.
+ * tope, si la SIGUIENTE corrida podría rebasarlo o si el consumo no se puede
+ * verificar. Nunca reactiva nada y nunca lanza: devuelve el aviso, o null.
  */
 export async function enforceBudget(limits: Limits, control: ApifyControl, nextRunUsd: number | null): Promise<string | null> {
   if (!limits.autoPause) return null
-  const budget = evaluateBudget(limits, limits.budgetUsd === null ? null : await control.monthlyUsage().catch(() => null))
-  if (budget.status === 'sin_tope') return null
-  if (budget.status === 'desconocido' || budget.status === 'invalido') return `Corte por presupuesto sin verificar (${budget.status})`
+  const budget = evaluateBudget(limits, await control.monthlyUsage().catch(() => null))
+  const unverified = budget.status === 'desconocido' || budget.status === 'invalido'
   const left = remainingUsd(budget) ?? 0
-  if (budget.status !== 'excedido' && (nextRunUsd === null || nextRunUsd <= left)) return null
-  const why =
-    budget.status === 'excedido'
-      ? `Tope de $${budget.budgetUsd} USD alcanzado`
+  if (!unverified && budget.status !== 'excedido' && (nextRunUsd === null || nextRunUsd <= left)) return null
+  const why = unverified
+    ? 'No se pudo verificar el consumo'
+    : budget.status === 'excedido'
+      ? 'Tope alcanzado'
       : `La siguiente corrida (hasta ${usd(nextRunUsd ?? 0)}) no cabe en lo que queda (${usd(left)})`
   try {
     const { changed } = await control.setEnabled(false)

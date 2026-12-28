@@ -7,11 +7,16 @@ import { withOpsLock, type LockStore } from './ops-lock.ts'
 import { runCapUsd, runInputs, type Project, type RunInput } from './project.ts'
 
 export interface LaunchRequests {
-  create(r: { kind: 'manual' | 'recovery'; input: RunInput; accountId: string | null; from?: string; to?: string }): Promise<string>
+  create(r: { kind: 'manual' | 'recovery'; input: RunInput; accountId: string | null; maxCostUsd: number; from?: string; to?: string }): Promise<string>
   link(id: string, apifyRunId: string): Promise<void>
   fail(id: string): Promise<void>
   /** Una extracción manual de los últimos minutos que aún no termina. */
   manualInProgress(): Promise<boolean>
+  /** Costo máximo de lo lanzado con esa cuenta que aún no termina. */
+  committedUsd(accountId: string | null, exceptId?: string): Promise<number>
+  /** Una recuperación sigue haciendo falta: el hueco existe, el grupo está activo y nadie más la pidió. */
+  recoveryStillNeeded(requestId: string): Promise<boolean>
+  setMaxCost(id: string, usd: number): Promise<void>
 }
 
 export interface LaunchDeps {
@@ -51,10 +56,13 @@ async function readyAccount(deps: Pick<LaunchDeps, 'activeAccount'>): Promise<Ap
   return account
 }
 
+/** El tope que se autoriza a Apify nunca pasa de lo que queda. */
+const capWithin = (input: RunInput, price: number, leftUsd: number) => Math.min(runCapUsd(input, price), Math.floor(leftUsd * 1000 + 1e-6) / 1000)
+
 /** Extracción manual de todos los grupos activos. */
 export async function launchManual(
   deps: LaunchDeps & { project: () => Promise<Project>; assertDeliverable: (a: ApifyAccount) => Promise<void> },
-  o: { from?: string; to?: string; confirm: boolean },
+  o: { from?: string; to?: string },
 ): Promise<{ started: number; unknown: number; maxPosts: number }> {
   return withOpsLock(deps.lock, async () => {
     const account = await readyAccount(deps)
@@ -64,13 +72,12 @@ export async function launchManual(
     const taskId = await deps.resolveTaskId(account)
     const price = await deps.usdPerPost()
     const maxPosts = inputs.reduce((n, i) => n + i.startUrls.length * i.resultsLimit, 0)
-    await assertBudget({
-      mode: 'run',
+    let { leftUsd } = await assertBudget({
       limits: account.limits,
       control: createApifyControl(account.token, taskId, { fetchImpl: deps.fetchImpl }),
       volume: { groups: inputs.reduce((n, i) => n + i.startUrls.length, 0), runs: inputs.length, maxPosts },
       usdPerPost: price,
-      confirmed: o.confirm,
+      committedUsd: await deps.requests.committedUsd(account.id),
     })
     await deps.assertDeliverable(account)
 
@@ -78,9 +85,11 @@ export async function launchManual(
     let unknown = 0
     for (const input of inputs) {
       // Se registra ANTES de lanzar: si el webhook llega primero, la reclama por su input.
-      const id = await deps.requests.create({ kind: 'manual', input, accountId: account.id, from: o.from, to: o.to })
+      const cap = capWithin(input, price, leftUsd)
+      leftUsd -= cap
+      const id = await deps.requests.create({ kind: 'manual', input, accountId: account.id, maxCostUsd: cap, from: o.from, to: o.to })
       try {
-        const runId = await startRun(account.token, taskId, input, runCapUsd(input, price), deps.fetchImpl)
+        const runId = await startRun(account.token, taskId, input, cap, deps.fetchImpl)
         if (runId) {
           await deps.requests.link(id, runId)
           started++
@@ -95,24 +104,28 @@ export async function launchManual(
 }
 
 /**
- * Corrida de recuperación de un grupo. Sin nadie que confirme: si no cabe entera
- * en el presupuesto, no se lanza. Solo si la cuenta que la pide sigue activa.
+ * Corrida de recuperación de un grupo. Entre que se detectó el hueco y se obtuvo
+ * el bloqueo pudo cerrarlo otra corrida, o pausarse el grupo: se comprueba otra
+ * vez aquí dentro, para no pagar algo que ya no hace falta.
  */
-export async function launchRecovery(deps: Omit<LaunchDeps, 'requests'>, accountId: string | null, input: RunInput): Promise<{ id: string } | { unknown: true }> {
+export async function launchRecovery(deps: LaunchDeps, accountId: string | null, requestId: string, input: RunInput): Promise<{ id: string } | { unknown: true }> {
   return withOpsLock(deps.lock, async () => {
     const account = await readyAccount(deps)
     if (account.id !== accountId) throw new ControlError('la cuenta ya no es la activa')
+    if (!(await deps.requests.recoveryStillNeeded(requestId))) throw new ControlError('el hueco ya no necesita recuperación')
+    if (await deps.requests.manualInProgress()) throw new ControlError('hay una extracción en curso que puede cubrirlo')
     const taskId = await deps.resolveTaskId(account)
     const price = await deps.usdPerPost()
-    await assertBudget({
-      mode: 'run',
-      strict: true,
+    const { leftUsd } = await assertBudget({
       limits: account.limits,
       control: createApifyControl(account.token, taskId, { fetchImpl: deps.fetchImpl }),
       volume: { groups: 1, runs: 1, maxPosts: input.resultsLimit * input.startUrls.length },
       usdPerPost: price,
+      committedUsd: await deps.requests.committedUsd(account.id, requestId),
     })
-    const id = await startRun(account.token, taskId, input, runCapUsd(input, price), deps.fetchImpl)
+    const cap = capWithin(input, price, leftUsd)
+    await deps.requests.setMaxCost(requestId, cap)
+    const id = await startRun(account.token, taskId, input, cap, deps.fetchImpl)
     return id ? { id } : { unknown: true }
   })
 }

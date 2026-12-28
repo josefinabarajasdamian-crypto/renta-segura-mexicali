@@ -294,7 +294,7 @@ export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
     async create(r) {
       const { data, error } = await admin
         .from('import_requests')
-        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId } : {}) })
+        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd } : {}) })
         .select('id')
         .single()
       if (error || !data) fail('import_requests (crear)', error)
@@ -313,6 +313,30 @@ export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
         .limit(0)
       if (error) fail('import_requests (en curso)', error)
       return (count ?? 0) > 0
+    },
+    async committedUsd(accountId, exceptId) {
+      if (!accountId) return 0
+      let query = admin
+        .from('import_requests')
+        .select('id, max_cost_usd')
+        .eq('account_id', accountId)
+        .in('status', ['launching', 'linked'])
+        .is('completed_at', null)
+        // Pasadas 6 h ya terminó (el Actor corre como máximo 5) y su costo está en el consumo.
+        .gte('created_at', new Date(Date.now() - 6 * 3_600_000).toISOString())
+      if (exceptId) query = query.neq('id', exceptId)
+      const { data, error } = await query
+      if (error) fail('import_requests (comprometido)', error)
+      return (data ?? []).reduce((n, r) => n + Number(r.max_cost_usd ?? 0), 0)
+    },
+    async setMaxCost(id, usd) {
+      const { error } = await admin.from('import_requests').update({ max_cost_usd: usd }).eq('id', id)
+      if (error) fail('import_requests (costo máximo)', error)
+    },
+    async recoveryStillNeeded(requestId) {
+      const { data, error } = await admin.rpc('recovery_still_needed', { p_request_id: requestId })
+      if (error) fail('recovery_still_needed', error)
+      return data === true
     },
   }
 }

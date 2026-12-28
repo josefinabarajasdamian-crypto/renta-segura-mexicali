@@ -124,6 +124,15 @@ eq "$(q "select kind from resolve_import_request('x2', now(), '2026-12-01', '{}'
 q "select * from begin_apify_sync_run('viejo','E')" >/dev/null
 ok "la función anterior sigue disponible para el código desplegado"
 
+q "update fb_group_checkpoints set needs_recovery=true, recovery_blocked=false, last_success_at=now() - interval '1 hour' where group_key='g:1'; update fb_groups set status='active', deleted_at=null where group_key='g:1'"
+RQ=$(q "insert into import_requests (kind, status, group_key, account_id) values ('recovery','launching','g:1','$A') returning id" | head -1)
+need() { q "select recovery_still_needed('$RQ')"; }
+eq "$(need)" t "recuperación vigente: sigue haciendo falta"
+q "update fb_group_checkpoints set needs_recovery=false where group_key='g:1'"; eq "$(need)" f "si otra corrida cerró el hueco, ya no"
+q "update fb_group_checkpoints set needs_recovery=true, last_success_at=now() + interval '1 second' where group_key='g:1'"; eq "$(need)" f "si el grupo se leyó después de pedirla, ya no"
+q "update fb_group_checkpoints set last_success_at=now() - interval '1 hour' where group_key='g:1'; update fb_groups set status='paused' where group_key='g:1'"; eq "$(need)" f "si el grupo se pausó, ya no"
+q "update fb_groups set status='active' where group_key='g:1'; insert into import_requests (kind, status, group_key, account_id) values ('recovery','linked','g:1','$A')"; eq "$(need)" f "si otra recuperación del grupo está en curso, ya no"
+denied "un costo máximo negativo se rechaza" "update import_requests set max_cost_usd=-1"
 LOCK="'apify-account-ops'"
 denied "sin bloqueo no se cambia de cuenta" "select switch_apify_account('$A','$O',$LOCK,'h1')"
 q "select acquire_apify_sync_lock($LOCK,'h1',60)" >/dev/null

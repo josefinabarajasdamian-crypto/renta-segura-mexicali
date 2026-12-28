@@ -92,7 +92,7 @@ export async function POST(req: Request) {
       // Solo la cuenta activa recupera huecos. El presupuesto y el bloqueo se
       // revisan en cada lanzamiento (launch.ts).
       if (!account.isActive || isPreview()) config.recovery = { ...config.recovery, enabled: false }
-      const launchRun = (input: Record<string, unknown>) => launchRecovery(center.launch, account.id, input as RunInput)
+      const launchRun = (input: Record<string, unknown>, requestId: string) => launchRecovery(center.launch, account.id, requestId, input as RunInput)
       const result = await runIncrementalSync(
         {
           store: createSupabaseSyncStore(supabaseAdmin, account.id),

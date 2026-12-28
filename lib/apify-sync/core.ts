@@ -208,7 +208,7 @@ export interface ApifySource {
    * Lanza la Task con un input que sobreescribe el configurado. `unknown`: Apify
    * no contestó y no se sabe si arrancó. Nunca se reintenta: se pagaría dos veces.
    */
-  launchRun(input: Record<string, unknown>): Promise<{ id: string } | { unknown: true }>
+  launchRun(input: Record<string, unknown>, requestId: string): Promise<{ id: string } | { unknown: true }>
 }
 
 export type ProcessOutcome =
@@ -831,7 +831,7 @@ async function planRecoveries(deps: SyncDeps, config: SyncConfig, stats: RunStat
     }
     const requestId = await store.createLaunchRequest('recovery', c.group_key, runInput)
     try {
-      const launched = await apify.launchRun(runInput)
+      const launched = await apify.launchRun(runInput, requestId)
       if ('id' in launched) await store.linkLaunchRequest(requestId, launched.id)
       else stats.alerts.push(`${c.group_key}: Apify no contestó al lanzar la recuperación; no se repite hasta saber si arrancó`)
       stats.recovery_launched++
