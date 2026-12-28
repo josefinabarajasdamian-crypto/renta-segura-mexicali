@@ -49,7 +49,7 @@ Cada paso se puede revertir por separado (`docs/operacion/respaldo-y-reversion.m
 2. Migración `20261228120000`, publicar el PR #69 y abrir *Diagnóstico de conexión*, con la extracción en pausa.
 3. Migración `20261229120000` y publicar el planificador. Sigue en pausa.
 4. *Diagnóstico de conexión*: todo correcto, incluido el reloj.
-5. «Conectar y activar». El primer plan sale en la hora siguiente si ya pasó la hora elegida.
+5. Con autorización del propietario: «Conectar y activar». El primer plan sale en la hora siguiente si ya pasó la hora elegida.
 6. A las 24 h y a los 7 días: revisar consumo contra plan y costo por propiedad.
 
 ## Qué falta comprobar con Apify real

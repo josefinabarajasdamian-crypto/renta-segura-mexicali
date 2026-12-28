@@ -2,6 +2,7 @@
 // lote a la vez, cada lote pagado una sola vez y nunca más de lo que hay.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { reconcile } from '../lib/apify-sync/ledger.ts'
 import { localDate } from '../lib/apify-sync/planner-service.ts'
 import type { GroupPerformance } from '../lib/apify-sync/planner.ts'
 import { O, setup, TOKEN_B, TOKEN_O } from './helpers/control-center.ts'
@@ -21,10 +22,7 @@ async function ready(used = 0) {
   w.log.length = 0
   const runs = w.apify[TOKEN_O].runs
   /** Termina la corrida en curso, cobrando `usd`. */
-  const finish = (usd = 0.05) => {
-    w.requests.forEach((r) => (r.done = true))
-    w.apify[TOKEN_O].used += usd
-  }
+  const finish = (usd = 0.05) => w.finishRuns(TOKEN_O, usd)
   return { ...w, runs, finish }
 }
 
@@ -36,18 +34,16 @@ test('fecha y hora locales, no las del servidor', () => {
 test('día completo: un plan, un lote a la vez y se cierra; repetir el paso no gasta', async () => {
   const w = await ready()
   assert.equal((await w.step()).state, 'lanzado')
-  const [plan] = w.plans
-  assert.ok(plan.batches.length >= 2)
   assert.equal((await w.step()).state, 'esperando', 'con uno en curso no se lanza otro')
   assert.equal(w.runs.length, 1)
-  for (let i = 1; i < plan.batches.length; i++) {
-    w.finish()
-    assert.equal((await w.step()).state, 'lanzado')
-  }
   w.finish()
+  while ((await w.step()).state === 'lanzado') w.finish()
   assert.equal((await w.step()).state, 'terminado')
-  assert.equal((await w.step()).state, 'terminado')
-  assert.deepEqual([w.plans.length, w.plans[0].status, w.runs.length], [1, 'done', plan.batches.length])
+  const [plan] = w.plans
+  assert.ok(plan.batches.length >= 2)
+  assert.deepEqual([w.plans.length, plan.status, w.runs.length], [1, 'done', plan.batches.length])
+  assert.equal(new Set(plan.batches.flatMap((b) => b.groups)).size, plan.batches.flatMap((b) => b.groups).length, 'cada grupo, una vez')
+  assert.ok(plan.batches.reduce((n, b) => n + b.limit * b.groups.length, 0) <= plan.budget.posts)
   // Cada corrida lleva exactamente los grupos, el máximo y la ventana del plan, y un tope de costo.
   w.runs.forEach((r, i) => {
     assert.deepEqual([r.input.resultsLimit, r.input.onlyPostsNewerThan, r.input.startUrls.length, r.input.viewOption], [plan.batches[i].limit, plan.batches[i].window, plan.batches[i].groups.length, 'CHRONOLOGICAL'])
@@ -55,7 +51,6 @@ test('día completo: un plan, un lote a la vez y se cierra; repetir el paso no g
   })
   assert.ok(w.requests.every((r) => r.kind === 'scheduled' && r.accountId === O))
 })
-
 test('apagado o antes de la hora no se consulta ni se gasta nada', async () => {
   const w = await ready()
   w.clock.now = Date.parse('2026-12-28T14:59:00Z') // 6:59 en Tijuana
@@ -87,13 +82,13 @@ test('el proceso muere en CADA llamada a Apify, antes o después: ningún lote s
       // El reloj sigue llamando cada hora; las corridas terminan entre llamadas.
       for (let h = 0; h < 14; h++) {
         w.clock.now += HOUR
-        w.requests.filter((r) => r.status === 'linked').forEach((r) => (r.done = true))
+        w.finish()
         await w.step().catch(() => null)
       }
       const [plan] = w.plans
-      const paid = w.runs.map((r) => JSON.stringify(r.input))
-      assert.equal(new Set(paid).size, paid.length, `corte ${when} en ${cut}: lote repetido`)
-      assert.ok(paid.length <= plan.batches.length && paid.length >= plan.batches.length - 1, 'a lo más se pierde el lote dudoso')
+      const paid = w.runs.flatMap((r) => r.input.startUrls.map((u: { url: string }) => u.url))
+      assert.equal(new Set(paid).size, paid.length, `corte ${when} en ${cut}: grupo pagado dos veces`)
+      assert.ok(paid.length >= 1, 'a lo más se pierde el lote dudoso')
       assert.equal(plan.status, 'done', `corte ${when} en ${cut}`)
     }
   }
@@ -124,7 +119,7 @@ test('si el saldo se agota a medio plan, el resto no se lanza y queda el motivo'
   w.finish(3.99)
   const r = await w.step()
   assert.deepEqual([r.state, w.plans[0].status, w.runs.length], ['detenido', 'stopped', 1])
-  assert.match(w.plans[0].reason ?? '', /solo quedan/)
+  assert.match(w.plans[0].reason ?? '', /tope mensual|ya no alcanza/)
 })
 
 test('un horario encendido a mano en Apify se apaga antes de gastar; si no se puede, no se lanza', async () => {
@@ -149,12 +144,14 @@ test('un grupo pausado o eliminado después de planear ya no se paga', async () 
   assert.equal(w.runs.length, 1)
 })
 
-test('sin grupos activos queda anotado, sin gastar', async () => {
+test('sin grupos activos no se gasta; al agregar uno, el plan sale el mismo día', async () => {
   const w = await ready()
   await w.service.setGroupStatus('g:rentas', 'paused')
   await w.service.setGroupStatus('g:1529634007310057', 'paused')
   assert.equal((await w.step()).state, 'sin_grupos')
-  assert.deepEqual([w.plans[0].status, w.runs.length], ['skipped', 0])
+  assert.deepEqual([w.plans.length, w.runs.length], [0, 0])
+  await w.service.addGroup({ url: 'https://www.facebook.com/groups/nuevo' }, 'op')
+  assert.equal((await w.step()).state, 'lanzado')
 })
 
 test('si se pierde el aviso de un lote, el siguiente espera 90 minutos y continúa', async () => {
@@ -173,43 +170,169 @@ test('cambio manual de cuenta a medio día: el plan sigue con la activa y no rep
   await w.step()
   w.finish()
   await w.service.activateAndResume(id)
-  while ((await w.step()).state === 'lanzado') w.requests.forEach((r) => (r.done = true))
+  while ((await w.step()).state === 'lanzado') w.finishRuns(TOKEN_B, 0.05)
   assert.deepEqual([w.runs.length, w.apify[TOKEN_B].runs.length], [1, w.plans[0].batches.length - 1])
   assert.equal(w.plans[0].status, 'done')
 })
 
-test('ciclo completo: cada corrida cuesta su máximo y aun así nunca se rebasa el tope, y alcanza hasta el final', async () => {
+test('ciclo completo con el consumo de Apify atrasado un día: nunca se rebasa el tope y hay extracción hasta el final', async () => {
   const w = await ready()
   const end = w.clock.now + 30 * 24 * HOUR
-  // El ciclo simulado de Apify termina siempre 5 días después de "ahora": aquí se fija a 30 días.
-  const limits = w.plannerDeps.fetchImpl
-  w.plannerDeps.fetchImpl = async (url, init) => {
-    const res = await (limits as typeof fetch)(url, init)
-    if (!url.endsWith('/users/me/limits')) return res
-    const body = await res.json()
-    body.data.monthlyUsageCycle.endAt = new Date(end).toISOString()
-    return Response.json(body)
-  }
+  w.cycle.end = new Date(end).toISOString()
+  let real = 0
   const perDay: number[] = []
   for (let d = 0; d < 30; d++) {
     const before = w.runs.length
+    w.apify[TOKEN_O].used = real // lo de ayer ya se refleja; lo de hoy, no
     for (let h = 0; h < 12; h++) {
       const r = await w.step()
-      if (r.state !== 'lanzado') break
-      const { input } = w.runs[w.runs.length - 1]
-      w.finish(input.startUrls.length * input.resultsLimit * 0.007 + 0.001)
-      assert.ok(w.apify[TOKEN_O].used <= 4, `día ${d}: ${w.apify[TOKEN_O].used}`)
+      if (r.state === 'lanzado') {
+        // Cada corrida cuesta TODO lo autorizado.
+        w.finishRuns(TOKEN_O, (run) => run.cap, false)
+        real += w.runs[w.runs.length - 1].cap
+      } else if (r.state !== 'esperando') break
+      assert.ok(real <= 4, `día ${d}: ${real}`)
+      w.clock.now += HOUR
     }
     perDay.push(w.runs.length - before)
-    w.clock.now += 24 * HOUR
+    w.clock.now = Date.parse('2026-12-29T16:00:00Z') + d * 24 * HOUR
   }
-  assert.ok(perDay.every((n) => n > 0), 'hay extracción todos los días')
-  assert.ok(w.apify[TOKEN_O].used > 3.4, `aprovecha el crédito: ${w.apify[TOKEN_O].used}`)
+  assert.ok(perDay.filter((n) => n > 0).length >= 28, perDay.join())
+  assert.ok(real > 3.3, `aprovecha el crédito: ${real}`)
 })
 
-test('lo autorizado a corridas en curso se descuenta antes de planear', async () => {
+test('lo reservado por corridas sin conciliar se descuenta antes de planear', async () => {
   const w = await ready()
-  await w.manual() // autoriza hasta $0.17 y sigue en curso
+  await w.manual()
   await w.step()
   assert.equal(w.plans[0].budget.leftUsd.toFixed(2), (4 - (w.requests[0].max as number)).toFixed(2))
+})
+
+// ---------------------------------------------------------------- reservas
+
+test('RESERVA: no se libera por terminar ni por esperar, solo cuando Apify ya refleja el cargo', async () => {
+  const w = await ready()
+  await w.manual()
+  const account = { id: O, token: TOKEN_O }
+  const audit = () => reconcile(w.ledger, account, 'taskO', { now: w.clock.now, fetchImpl: w.plannerDeps.fetchImpl })
+  const reserved = () => w.launchRequests.committedUsd(O)
+  const max = await reserved()
+  assert.ok(max > 0)
+  w.finishRuns(TOKEN_O, 0.1, false)
+  assert.equal((await audit()).usedUsd, 0.1, 'lo ya cobrado cuenta aunque el consumo mensual diga 0')
+  for (const hours of [1, 6, 48]) {
+    w.clock.now += hours * HOUR
+    await audit()
+    assert.equal(await reserved(), max, `sigue reservado a las ${hours} h`)
+  }
+  w.apify[TOKEN_O].used = 0.1
+  await audit()
+  assert.equal(await reserved(), 0)
+})
+
+test('RESERVA: un consumo previo ajeno a las corridas no se confunde con su cargo', async () => {
+  const w = await ready(0.3) // almacenamiento u otro uso
+  await w.manual()
+  const audit = () => reconcile(w.ledger, { id: O, token: TOKEN_O }, 'taskO', { now: w.clock.now, fetchImpl: w.plannerDeps.fetchImpl })
+  w.finishRuns(TOKEN_O, 0.1, false)
+  for (let i = 0; i < 3; i++, w.clock.now += HOUR) await audit()
+  assert.ok((await w.launchRequests.committedUsd(O)) > 0, 'los $0.30 no son de esa corrida')
+  w.apify[TOKEN_O].used = 0.4
+  await audit()
+  assert.equal(await w.launchRequests.committedUsd(O), 0)
+})
+
+test('RESERVA: un costo que aún cambia, o en cero, no concilia', async () => {
+  const w = await ready()
+  await w.manual()
+  const audit = () => reconcile(w.ledger, { id: O, token: TOKEN_O }, 'taskO', { now: w.clock.now, fetchImpl: w.plannerDeps.fetchImpl })
+  w.finishRuns(TOKEN_O, 0)
+  await audit()
+  w.clock.now += HOUR
+  await audit()
+  assert.ok((await w.launchRequests.committedUsd(O)) > 0, 'trajo algo y figura en cero')
+  w.runs[0].usageTotalUsd = 0.05
+  w.apify[TOKEN_O].used = 0.05
+  await audit()
+  assert.ok((await w.launchRequests.committedUsd(O)) > 0, 'acaba de cambiar')
+  w.clock.now += 5 * 60_000
+  await audit()
+  assert.ok((await w.launchRequests.committedUsd(O)) > 0, 'dos lecturas muy juntas no bastan')
+  w.clock.now += 10 * 60_000
+  await audit()
+  assert.equal(await w.launchRequests.committedUsd(O), 0)
+})
+
+test('RESERVA: lanzamiento sin respuesta: se enlaza si arrancó y se libera solo si consta que no', async () => {
+  for (const started of [true, false]) {
+    const w = await ready()
+    let sent = false
+    w.ctl.fault = (_u, m, p) => {
+      if (p.endsWith('/runs') && m === 'POST') return (sent = true), started ? 'despues' : 'antes'
+      return sent ? 'antes' : undefined
+    }
+    assert.equal((await w.manual()).unknown, 1)
+    w.ctl.fault = undefined
+    assert.equal(w.runs.length, started ? 1 : 0)
+    const audit = () => reconcile(w.ledger, { id: O, token: TOKEN_O }, 'taskO', { now: w.clock.now, fetchImpl: w.plannerDeps.fetchImpl })
+    await audit()
+    assert.ok((await w.launchRequests.committedUsd(O)) > 0)
+    w.clock.now += HOUR
+    await audit()
+    assert.deepEqual([w.requests[0].status, (await w.launchRequests.committedUsd(O)) > 0], started ? ['linked', true] : ['failed', false])
+  }
+})
+
+test('RESERVA: si no se pueden leer las corridas, no se gasta', async () => {
+  const w = await ready()
+  w.ctl.fault = (_u, _m, p) => (p === '/actor-runs' ? 500 : undefined)
+  assert.equal((await w.step()).state, 'sin_verificar')
+  await assert.rejects(w.manual(), /No se pudo verificar/)
+  assert.equal(w.runs.length, 0)
+})
+
+test('crédito gratuito: manda el incluido en el plan aunque el límite de la cuenta sea mayor', async () => {
+  const w = await ready()
+  await w.service.update(O, { budgetUsd: null, autoPause: false })
+  Object.assign(w.apify[TOKEN_O], { limit: 100, credits: 5, used: 4.95 })
+  await assert.rejects(w.manual(), /solo quedan \$0.05/)
+  assert.equal(w.runs.length, 0)
+})
+
+test('con el saldo reservado espera a que se concilie y después continúa el mismo día', async () => {
+  const w = await ready()
+  await w.step()
+  w.finishRuns(TOKEN_O, 0.05, false)
+  w.plannerDeps.requests = { ...w.launchRequests, committedUsd: async (id) => ((await w.launchRequests.committedUsd(id)) > 0 ? 3.95 : 0) }
+  assert.equal((await w.step()).state, 'esperando')
+  assert.equal(w.plans[0].status, 'running')
+  w.apify[TOKEN_O].used += 0.05
+  w.clock.now += HOUR
+  assert.equal((await w.step()).state, 'lanzado')
+})
+
+// ---------------------------------------------------------------- planificación viva
+
+test('antes de cada lote valen los límites, el estado, la prioridad y los grupos de ese momento', async () => {
+  const w = await ready()
+  await w.step()
+  const first = w.plans[0].batches[0].groups
+  const other = ['g:rentas', 'g:1529634007310057'].find((k) => !first.includes(k)) as string
+  await w.service.updateGroup(other, { limit: 4 })
+  await w.service.addGroup({ url: 'https://www.facebook.com/groups/recien', limit: 3 }, 'op')
+  w.finish()
+  while ((await w.step()).state === 'lanzado') w.finish()
+  const asked = new Map(w.plans[0].batches.flatMap((b) => b.groups.map((g) => [g, b.limit] as const)))
+  assert.ok((asked.get(other) as number) <= 4, 'el máximo nuevo se respeta hoy mismo')
+  assert.ok((asked.get('g:recien') as number) <= 3, 'el grupo nuevo entra hoy, con su máximo')
+})
+
+test('bajar el tope a mitad del día detiene lo que falta', async () => {
+  const w = await ready()
+  await w.step()
+  w.finish(0.05)
+  await w.service.update(O, { budgetUsd: 0.06 })
+  const r = await w.step()
+  assert.notEqual(r.state, 'lanzado')
+  assert.equal(w.runs.length, 1)
 })

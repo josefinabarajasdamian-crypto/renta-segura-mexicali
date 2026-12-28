@@ -167,11 +167,12 @@ async function listProjectWebhooks(call: ApifyCall): Promise<RawWebhook[]> {
   return (list.data?.items ?? []).filter((w) => (w.requestUrl ?? '').includes(WEBHOOK_PATH))
 }
 
-export function webhookUrl(baseUrl: string, accountId: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}${WEBHOOK_PATH}?account=${accountId}`
+/** La cuenta original (null) usa la dirección sin identificador. */
+export function webhookUrl(baseUrl: string, accountId: string | null): string {
+  return `${baseUrl.replace(/\/+$/, '')}${WEBHOOK_PATH}${accountId ? `?account=${accountId}` : ''}`
 }
 
-/** Crea o corrige el webhook. El secreto va en una cabecera, nunca en la URL. */
+/** Crea o corrige el webhook. Uno desactivado no se toca: se crea otro. El secreto va en una cabecera, nunca en la URL. */
 export async function ensureWebhook(call: ApifyCall, taskId: string, url: string, secret: string, done: string[]): Promise<void> {
   const payload = {
     eventTypes: EVENTS,
@@ -179,7 +180,7 @@ export async function ensureWebhook(call: ApifyCall, taskId: string, url: string
     requestUrl: url,
     headersTemplate: JSON.stringify({ 'x-apify-secret': secret }),
   }
-  const find = async () => (await listProjectWebhooks(call)).find((w) => w.condition?.actorTaskId === taskId) ?? null
+  const find = async () => (await listProjectWebhooks(call)).find((w) => w.condition?.actorTaskId === taskId && w.isEnabled !== false) ?? null
   const existing = await find()
   if (existing) {
     await call(`/webhooks/${encodeURIComponent(existing.id)}`, 'PUT', payload)
@@ -204,11 +205,11 @@ export async function webhookProblem(call: ApifyCall, task: { id: string; actId?
   if (own.length === 0) {
     if (expectedUrl !== null) return 'Falta el webhook hacia Renta Segura.'
     return hooks.length === 0
-      ? 'No se encontró en Apify un webhook hacia Renta Segura. Revísalo en la Task, pestaña Integrations.'
+      ? 'No se encontró en Apify un webhook hacia Renta Segura.'
       : 'Hay un webhook hacia Renta Segura, pero está ligado a otra Task u otro Actor.'
   }
   const live = own.filter((w) => w.isEnabled !== false)
-  if (live.length === 0) return 'El webhook hacia Renta Segura está desactivado en Apify. Actívalo en la Task, pestaña Integrations.'
+  if (live.length === 0) return 'El webhook hacia Renta Segura está desactivado en Apify.'
   if (!live.some((w) => !w.eventTypes || w.eventTypes.includes(EVENTS[0]))) return 'El webhook no avisa cuando una corrida termina bien.'
   return null
 }

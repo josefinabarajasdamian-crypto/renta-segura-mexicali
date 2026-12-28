@@ -27,7 +27,7 @@ interface GroupsResponse {
   defaultLimit: number | null
   runHour: number | null
   plan: {
-    status: 'draft' | 'blocked' | 'running' | 'done' | 'stopped' | 'skipped'
+    status: 'draft' | 'blocked' | 'running' | 'done' | 'stopped'
     reason: string | null
     budget: DailyPlan['budget'] | null
     decisions: Decision[]
@@ -155,7 +155,7 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
               Quedan {usd(plan.budget.leftUsd)} para {plan.budget.daysLeft} día(s): {usd(plan.budget.todayUsd)} por día.
             </p>
           )}
-          {plan.reason && <p className={plan.status === 'skipped' ? 'text-muted-foreground' : 'text-destructive'}>{plan.reason}</p>}
+          {plan.reason && <p className="text-destructive">{plan.reason}</p>}
         </div>
       )}
       {paid > 0 && (

@@ -9,6 +9,7 @@ import {
   assertBudget, ControlError, createApifyCall, createApifyControl, DEFAULT_RESULTS_LIMIT, defaultBudgetUsd, evaluateBudget, intervalMinutesFromCron,
   isIntervalHours, isResultsLimit, launchBlockReason, remainingUsd, windowMinutesForInterval, type FetchLike, type MonthlyUsage,
 } from './control.ts'
+import { reconcile, type LedgerStore } from './ledger.ts'
 import { OPS_LOCK, withOpsLock } from './ops-lock.ts'
 import { activeGroups, type InputSchema, desiredState, groupLimit, inputErrors, parseGroupUrl, pickSchemaFields, runInputs, type FbGroup, type Project } from './project.ts'
 import { CHUNK, type GroupPerformance } from './planner.ts'
@@ -23,8 +24,9 @@ export interface ServiceDeps {
   fetchImpl?: FetchLike
   /** Costo medido por publicación. */
   usdPerPost: () => Promise<number>
-  /** Costo máximo de corridas en curso de esa cuenta. */
+  /** Reservas de esa cuenta aún sin conciliar. */
   committedUsd: (accountId: string) => Promise<number>
+  ledger: LedgerStore
 }
 
 /** Una comprobación de la verificación en seco. */
@@ -46,7 +48,7 @@ export interface AccountView {
   autoPause: boolean
   limitsFrom: 'panel' | 'vercel'
   authorization: { at: string; by: string | null; ref: string | null } | null
-  usage: { usedUsd: number; limitUsd: number | null; remainingUsd: number | null; cycleEnd: string | null; stale: boolean; checkedAt: string | null } | null
+  usage: { usedUsd: number; limitUsd: number | null; remainingUsd: number | null; reservedUsd: number; cycleEnd: string | null; stale: boolean; checkedAt: string | null } | null
   connection: { ok: boolean | null; detail: string | null; checkedAt: string | null }
   /** Extrae: el planificador en la activa, un horario de Apify en las demás. null = sin datos. */
   scheduleEnabled: boolean | null
@@ -130,7 +132,7 @@ const HOUR = 3_600_000
 /** Reintentos automáticos de una preparación fallida; después espera al operador. */
 const MAX_AUTO_ATTEMPTS = 5
 
-export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl, usdPerPost, committedUsd }: ServiceDeps) {
+export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl, usdPerPost, committedUsd, ledger }: ServiceDeps) {
   const call = (token: string, timeoutMs = 25_000) => createApifyCall(token, { fetchImpl, timeoutMs })
   const controlFor = (token: string, taskId: string, timeoutMs = 25_000) => createApifyControl(token, taskId, { fetchImpl, timeoutMs })
   const locked = <T>(work: (holder: string) => Promise<T>) => withOpsLock(store, work)
@@ -269,11 +271,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     const taskId = await realTaskId(account)
     const desired = desiredState(p)
     const done: string[] = []
-    if (await silence(account.token, taskId)) {
-      done.push('horario de Apify apagado: ahora decide Renta Segura')
-      // Venía extrayendo: el planificador toma el relevo, no se detiene el servicio.
-      if (row.is_active && !p.config.planner_enabled) await store.updateConfig({ planner_enabled: true, app_url: baseUrl.replace(/\/+$/, '') }, 'relevo')
-    }
+    // Nunca enciende el plan a cambio: extraer solo empieza con «Conectar y activar».
+    if (await silence(account.token, taskId)) done.push('horario de Apify apagado')
     if (desired) {
       await validateInputs(api, p.config.actor_id, runInputs(p))
       await applyDesired(api, taskId, desired, done)
@@ -343,6 +342,13 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       if (row.is_original) {
         // Sus recursos y su webhook se crearon a mano: solo se sincroniza.
         created.push(...(await sync(row, p)))
+        const account = await resolve(row)
+        const api = call(account.token)
+        const task = await findTask(api, await realTaskId(account))
+        if (task && account.webhookSecret && (await webhookProblem(api, task, null))) {
+          await mark({ setup_step: 'webhook' })
+          await ensureWebhook(api, task.id, webhookUrl(baseUrl, null), account.webhookSecret, created)
+        }
       } else {
         const secrets = await store.secrets(id)
         if (!secrets?.token || !secrets.webhookSecret) throw new ControlError('Las credenciales no están disponibles. Vuelve a pegar el token.')
@@ -412,11 +418,12 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     const created = await makeReady(id)
     const { row, rows } = await find(id)
     const account = await resolve(row)
-    const control = controlFor(account.token, await realTaskId(account), 40_000)
+    const taskId = await realTaskId(account)
     const p = await project()
     // Que quepa al menos una muestra; el tamaño de cada día lo fija el planificador.
-    await assertBudget({ limits: account.limits, control, volume: { groups: 1, runs: 1, maxPosts: CHUNK }, usdPerPost: await usdPerPost(), committedUsd: await committedUsd(row.id) })
-    await silence(account.token, await realTaskId(account))
+    const usage = await reconcile(ledger, account, taskId, { fetchImpl }).catch(() => null)
+    assertBudget({ limits: account.limits, usage, volume: { groups: 1, runs: 1, maxPosts: CHUNK }, usdPerPost: await usdPerPost(), committedUsd: await committedUsd(row.id) })
+    await silence(account.token, taskId)
     if (!row.is_active) await switchTo(row, rows, holder)
     try {
       await store.updateConfig({ planner_enabled: true, app_url: baseUrl.replace(/\/+$/, '') }, 'activación')
@@ -672,7 +679,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       await step('Presupuesto', async () => {
         const budget = evaluateBudget(account.limits, await control.monthlyUsage())
         const committed = await committedUsd(row.id)
-        return `consumo $${budget.usage?.usedUsd.toFixed(2)}, quedan $${(remainingUsd(budget) ?? 0).toFixed(2)}${committed > 0 ? ` menos $${committed.toFixed(2)} en curso` : ''}`
+        return `consumo $${budget.usage?.usedUsd.toFixed(2)}, quedan $${(remainingUsd(budget) ?? 0).toFixed(2)}${committed > 0 ? ` menos $${committed.toFixed(2)} reservados` : ''}`
       })
       return lines
     },
@@ -703,15 +710,17 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
 
     // ---- Configuración general y grupos ------------------------------------
 
-    pauseActive: () =>
-      locked(async (): Promise<{ message: string }> => {
-        // Primero el planificador: aunque Apify no responda, ya no se lanza nada.
-        await store.updateConfig({ planner_enabled: false }, 'pausa')
+    async pauseActive(): Promise<{ message: string }> {
+      // Sin esperar turno: desde aquí la base rechaza cualquier lanzamiento del plan,
+      // aunque haya otra operación en curso o Apify no responda.
+      await store.updateConfig({ planner_enabled: false }, 'pausa')
+      return locked(async () => {
         const row = (await store.list()).find((r) => r.is_active)
         const account = row && (await resolve(row))
         if (account?.ready) await silence(account.token, await realTaskId(account))
         return { message: 'Extracción en pausa.' }
-      }),
+      })
+    },
 
     setRunHour: (hour: unknown, by: string) =>
       locked(async () => {
@@ -802,7 +811,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
           if (account?.token) {
             const control = controlFor(account.token, account.taskId, 7_000)
             const [usage, schedules] = await Promise.all([
-              control.monthlyUsage().catch((err) => {
+              (row.is_active ? realTaskId(account).then((t) => reconcile(ledger, account, t, { fetchImpl })) : control.monthlyUsage()).catch((err) => {
                 liveError = explain(err)
                 return null
               }),
@@ -816,6 +825,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
           const usage = live ?? (saved === null ? null : { usedUsd: saved, limitUsd: num(row.usage_limit_usd), cycleStart: row.cycle_start, cycleEnd: row.cycle_end })
           const limits = accountLimits(row, env)
           const budget = evaluateBudget(limits, usage)
+          const reserved = await committedUsd(row.id).catch(() => 0)
+          const left = remainingUsd(budget)
           const problem = row.setup_status !== 'ready' && row.setup_error ? row.setup_error : account && account.problems.length > 0 ? account.problems.join(', ') : liveError
           return {
             id: row.id,
@@ -834,7 +845,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
             usage: usage && {
               usedUsd: usage.usedUsd,
               limitUsd: usage.limitUsd,
-              remainingUsd: remainingUsd(budget),
+              remainingUsd: left === null ? null : Math.max(0, left - reserved),
+              reservedUsd: reserved,
               cycleEnd: usage.cycleEnd,
               stale: !live,
               checkedAt: live ? new Date().toISOString() : row.last_checked_at,

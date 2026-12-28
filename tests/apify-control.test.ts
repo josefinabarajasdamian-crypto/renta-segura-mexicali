@@ -30,6 +30,7 @@ function fakeApify(o: { schedules?: Schedule[]; window?: string | null; used?: n
     if (path === '/schedules') return Response.json({ data: { items: schedules.map((s) => ({ id: s.id })) } })
     if (path === '/users/me/limits')
       return Response.json({ data: { monthlyUsageCycle: { startAt: 'a', endAt: 'b' }, current: { monthlyUsageUsd: o.used ?? 0 } } })
+    if (path === '/users/me') return Response.json({ data: { id: 'u' } })
     if (path === '/actor-tasks/task/input') return Response.json(Object.assign(input, body))
     const s = schedules.find((x) => path === `/schedules/${x.id}`)
     return s ? Response.json({ data: Object.assign(s, body) }) : new Response('{}', { status: 404 })

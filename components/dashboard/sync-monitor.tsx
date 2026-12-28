@@ -18,6 +18,35 @@ interface DiagLine {
   detail: string
 }
 
+interface ClockStatus {
+  job: boolean
+  test: { sent: string | null; answered: string | null; http: number | null }
+}
+
+// Prueba real del reloj: Supabase Cron → red → Renta Segura → base. No gasta en
+// Apify ni necesita que la extracción esté activa. Tarda hasta un minuto y medio.
+async function testClock(): Promise<DiagLine> {
+  const label = 'Reloj: Supabase Cron → Renta Segura'
+  const read = () => apiFetchJson<ClockStatus>('/api/apify/accounts?clock=1', { timeoutMs: 15_000 })
+  try {
+    const before = (await read()).test.sent
+    await apiFetchJson('/api/apify/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'test_clock' }), timeoutMs: 20_000 })
+    let last: ClockStatus | null = null
+    for (let i = 0; i < 18; i++) {
+      await new Promise((done) => setTimeout(done, 5_000))
+      last = await read()
+      const { sent, answered } = last.test
+      if (sent && sent !== before && answered) {
+        return { label, ok: last.job, detail: last.job ? `llamada de prueba atendida en ${((Date.parse(answered) - Date.parse(sent)) / 1000).toFixed(1)} s, sin tocar Apify` : 'la prueba llegó, pero falta el trabajo de cada hora en Supabase' }
+      }
+    }
+    const sent = last?.test.sent && last.test.sent !== before
+    return { label, ok: false, detail: sent ? `Supabase llamó, pero la app no respondió${last?.test.http ? ` (HTTP ${last.test.http})` : ''}` : 'Supabase Cron no ejecutó la prueba' }
+  } catch (err) {
+    return { label, ok: false, detail: err instanceof ApiError ? err.message : 'no se pudo completar' }
+  }
+}
+
 // Ubica en qué tramo falla un "TypeError: Failed to fetch": navegador→
 // Vercel (/api/health), navegador→Supabase (directo) y, desde el servidor,
 // Vercel→Supabase / Vercel→Apify.
@@ -318,7 +347,9 @@ export function SyncMonitor() {
                 disabled={diagRunning}
                 onClick={async () => {
                   setDiagRunning(true)
-                  setDiag(await runDiagnostics())
+                  const lines = await runDiagnostics()
+                  setDiag([...lines, { label: 'Reloj: Supabase Cron → Renta Segura', ok: true, detail: 'probando; tarda hasta minuto y medio…' }])
+                  setDiag([...lines, await testClock()])
                   setDiagRunning(false)
                 }}
               >

@@ -186,6 +186,7 @@ function UsageBar({ account }: { account: AccountView }) {
         {[
           ['Saldo disponible', usd(usage.remainingUsd)],
           ['Consumo del ciclo', usd(usage.usedUsd)],
+          ...(usage.reservedUsd > 0 ? [['Reservado, por confirmar', usd(usage.reservedUsd)]] : []),
           ['Tope', budgetUsd === null ? 'sin tope' : `${usd(budgetUsd)}${account.autoPause ? ' (corte auto.)' : ''}`],
           ['Renueva', day(usage.cycleEnd)],
         ].map(([k, v]) => (

@@ -18,7 +18,7 @@ Se pega el token, se confirma la autorización y se pulsa **Conectar y activar**
 
 1. obtiene la identidad y el nombre, y cifra el token en Vault;
 2. comprueba que el Actor esté disponible, use permisos limitados y acepte la configuración (esquema publicado y validador de Apify);
-3. crea la Task y el webhook, y los verifica leyéndolos. No crea horarios en Apify;
+3. crea la Task y el webhook (también los repone si faltan, en cualquier cuenta), y los verifica leyéndolos. No crea horarios en Apify;
 4. revisa el presupuesto;
 5. pausa la cuenta anterior, confirma en Apify que quedó en pausa, cambia y enciende el plan diario.
 
@@ -52,11 +52,10 @@ Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma c
 | Bloqueo, sin poder confirmar | Tope alcanzado; consumo que no se puede verificar; o costo máximo que no cabe entero en lo que queda |
 | Advertencia, se puede confirmar | Una extracción manual que gasta más del doble de lo que toca por día |
 | Reparto diario | El plan nunca pasa de lo que queda entre los días que faltan del ciclo |
-| Recuperación automática | Se comprueba otra vez con el bloqueo tomado: si otra corrida cerró el hueco o el grupo se pausó, no se paga |
 | Tope por corrida | Lo aplica Apify (`maxTotalChargeUsd`) |
 | Corte | Si el saldo no alcanza, el plan del día se detiene y queda el motivo |
 
-"Lo que queda" es el menor entre tu tope y el límite de Apify, menos lo consumido y menos el costo autorizado a corridas que siguen en curso.
+"Lo que queda" es el menor entre tu tope, el límite de Apify y el crédito incluido en el plan, menos lo consumido y lo reservado a corridas cuyo cargo aún no se concilia (`planificador.md`).
 
 - Si una corrida se detiene por su tope, sus grupos no se dan por cubiertos.
 - Un lanzamiento sin respuesta nunca se repite: se busca entre las corridas nuevas y, si no aparece, se espera al webhook.
@@ -66,11 +65,11 @@ Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma c
 
 ## Verificación
 
-**Diagnóstico de conexión** compara el proyecto con lo que hay de verdad en Apify (token, Actor, esquema, Task, webhook, horario y presupuesto). No escribe ni lanza nada, y funciona antes de inicializar.
+**Diagnóstico de conexión** compara el proyecto con lo que hay de verdad en Apify (token, Actor, esquema, Task, webhook, horario y presupuesto) y prueba el reloj de Supabase. No lanza nada ni cambia Apify.
 
 ## Concurrencia
 
-Cambios de cuenta, grupos, extracciones manuales, plan diario y recuperaciones usan un mismo bloqueo (`apify-account-ops`, en `apify_sync_locks`, 90 s). El cambio de cuenta exige además, en la base, tener ese bloqueo y que la activa siga siendo la comprobada.
+Cambios de cuenta, grupos, extracciones manuales y plan diario usan un mismo bloqueo (`apify-account-ops`, en `apify_sync_locks`, 90 s). El cambio de cuenta exige además, en la base, tener ese bloqueo y que la activa siga siendo la comprobada.
 
 ## Seguridad
 

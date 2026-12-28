@@ -23,6 +23,9 @@ export interface GroupPerformance {
   posts_per_day: number | null
   last_run_at: string | null
   cost_usd: number | null
+  /** Lo mismo que útiles y extraídas, pero lo reciente pesa más (mitad cada 14 días). */
+  score_useful?: number
+  score_extracted?: number
 }
 
 export interface GroupState extends GroupPerformance {
@@ -65,6 +68,10 @@ export interface PlanInput {
   explorationShare: number
   recoveryShare: number
   groups: GroupState[]
+  /** Lo que ya se pidió hoy, por grupo: cuenta en el reparto y no se repite. */
+  visited?: ReadonlyMap<string, number>
+  /** Publicaciones del día fijadas al empezarlo: durante el día solo puede bajar. */
+  maxPosts?: number
 }
 
 export interface DailyPlan {
@@ -89,6 +96,8 @@ const PRIORITY_WEIGHT = { 1: 0.5, 2: 1, 3: 2 } as const
 /** Un grupo flojo se vuelve a probar de vez en cuando, por si cambió. */
 const WEAK_RETRY_DAYS = 7
 
+const usefulOf = (g: GroupPerformance) => g.score_useful ?? g.useful
+const paidOf = (g: GroupPerformance) => g.score_extracted ?? g.extracted
 const days = (iso: string | null, now: number, fallback: number) => (iso ? Math.max(0, (now - Date.parse(iso)) / DAY) : fallback)
 
 function stageOf(s: GroupState, yieldRate: number): Stage {
@@ -102,13 +111,15 @@ export function planDay(o: PlanInput): DailyPlan {
   const daysLeft = Math.max(1, Math.ceil(((o.cycleEnd ? Date.parse(o.cycleEnd) : o.now + 30 * DAY) - o.now) / DAY))
   // Reparto parejo de lo que queda: si se gastó de más, los días siguientes bajan solos.
   const todayUsd = Math.max(0, (o.leftUsd * SAFETY) / daysLeft)
-  const posts = Math.min(MAX_POSTS_PER_DAY, Math.floor(todayUsd / o.usdPerPost + 1e-9))
+  const visited = o.visited ?? new Map<string, number>()
+  const spentPosts = [...visited.values()].reduce((n, p) => n + p, 0)
+  const posts = Math.min(o.maxPosts ?? MAX_POSTS_PER_DAY, spentPosts + Math.floor(todayUsd / o.usdPerPost + 1e-9))
 
   // Con pocos datos, el rendimiento se acerca al promedio del proyecto.
-  const totals = active.reduce((t, g) => ({ useful: t.useful + g.useful, extracted: t.extracted + g.extracted }), { useful: 0, extracted: 0 })
+  const totals = active.reduce((t, g) => ({ useful: t.useful + usefulOf(g), extracted: t.extracted + paidOf(g) }), { useful: 0, extracted: 0 })
   const average = totals.extracted >= 50 ? totals.useful / totals.extracted : 0.25
   const candidates = active.map((s) => {
-    const rate = (s.useful + 10 * average) / (s.extracted + 10)
+    const rate = (usefulOf(s) + 10 * average) / (paidOf(s) + 10)
     const stage = stageOf(s, rate)
     const idle = days(s.last_run_at, o.now, 3)
     const gap = s.recovery_from ? o.now - Date.parse(s.recovery_from) : 0
@@ -117,7 +128,9 @@ export function planDay(o: PlanInput): DailyPlan {
     const expected = Math.max(CHUNK, Math.round((s.posts_per_day ?? 20) * span))
     const weak = stage === 'improductivo' || stage === 'redundante'
     return {
-      s, rate, stage, idle, expected, recovering, weak, given: 0,
+      s, rate, stage, idle, expected, recovering, weak,
+      given: visited.get(s.group_key) ?? 0,
+      closed: visited.has(s.group_key),
       // El máximo propio del grupo, si lo tiene, siempre se respeta.
       cap: Math.min(expected, s.group.results_limit ?? MAX_PER_GROUP, MAX_PER_GROUP, weak ? CHUNK : stage === 'explorando' ? 12 : Infinity),
       rests: weak && idle < WEAK_RETRY_DAYS,
@@ -128,11 +141,12 @@ export function planDay(o: PlanInput): DailyPlan {
   // Valor de pedir más a un grupo: baja conforme se agota lo nuevo (evita pagar
   // repetidas) y sube con los días sin visitarlo (nadie queda olvidado).
   const value = (c: Candidate) => c.rate * PRIORITY_WEIGHT[c.s.group.priority] * (1 + 0.25 * Math.min(c.idle, 14)) * Math.exp(-c.given / c.expected)
-  let free = posts
-  const spend = (pool: number, eligible: (c: Candidate) => boolean): number => {
-    let used = 0
+  let free = posts - spentPosts
+  const spend = (reserve: number, eligible: (c: Candidate) => boolean): number => {
+    let used = candidates.filter((c) => c.closed && eligible(c)).reduce((n, c) => n + c.given, 0)
+    const pool = Math.max(reserve, used)
     for (;;) {
-      const options = candidates.filter((c) => !c.rests && eligible(c) && c.given < c.cap)
+      const options = candidates.filter((c) => !c.rests && !c.closed && eligible(c) && c.given < c.cap)
       if (options.length === 0) return used
       const best = options.reduce((a, b) => (value(b) > value(a) ? b : a))
       const step = Math.min(CHUNK, best.cap - best.given)
@@ -146,12 +160,14 @@ export function planDay(o: PlanInput): DailyPlan {
   const share = (s: number) => (posts >= CHUNK ? Math.max(CHUNK, Math.round(posts * s)) : 0)
   const exploration = o.explorationShare > 0 ? spend(share(o.explorationShare), (c) => c.stage === 'explorando') : 0
   const recovery = o.recoveryShare > 0 ? spend(share(o.recoveryShare), (c) => c.recovering) : 0
-  spend(free, (c) => c.stage !== 'explorando' || !candidates.some((x) => x.stage === 'rindiendo'))
+  spend(posts, (c) => c.stage !== 'explorando' || !candidates.some((x) => x.stage === 'rindiendo'))
 
   const decisions = candidates.map((c): Decision => {
     const pct = `${Math.round(c.rate * 100)}% útil`
     const saturated = c.stage === 'rindiendo' && c.expected > Math.max(c.given, CHUNK) * 2
-    const why = c.rests
+    const why = c.closed
+      ? 'ya se pidió hoy'
+      : c.rests
       ? `${c.stage}: se vuelve a probar en ${Math.ceil(WEAK_RETRY_DAYS - c.idle)} días`
       : c.given === 0
         ? posts < CHUNK ? 'sin presupuesto hoy' : `hoy rinden más otros grupos (${pct})`
@@ -161,7 +177,7 @@ export function planDay(o: PlanInput): DailyPlan {
 
   // El Actor usa un máximo y una ventana por corrida: se juntan los que coinciden.
   const byShape = new Map<string, Batch>()
-  for (const c of candidates.filter((x) => x.given > 0).sort((a, b) => value(b) - value(a))) {
+  for (const c of candidates.filter((x) => x.given > 0 && !x.closed).sort((a, b) => value(b) - value(a))) {
     // Un margen de 2 h sobre la última visita; lo ya visto no se vuelve a guardar.
     const hours = Math.min(72, Math.ceil(Math.max(6, (c.recovering ? (o.now - Date.parse(c.s.recovery_from as string)) / DAY : c.idle) * 24 + 2) / 6) * 6)
     const key = `${c.given}|${hours}`

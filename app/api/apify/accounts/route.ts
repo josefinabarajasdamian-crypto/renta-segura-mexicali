@@ -11,16 +11,12 @@ export const maxDuration = 60
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const NO_ADMIN = { error: 'Falta configurar SUPABASE_SERVICE_ROLE_KEY.' }
 
-/** El reloj que llama al planificador: instalado y con qué fue lo último que hizo. */
-async function clockLine() {
-  const label = 'Reloj del plan diario'
-  const { data, error } = (await supabaseAdmin?.rpc('extraction_clock_status')) ?? { data: null, error: true }
-  if (error || !data) return { label, ok: false, detail: 'no se pudo consultar; revisa que esté aplicada 20261229120000' }
-  const s = data as { job: boolean; net: boolean; last_tick: string | null; last_used: string | null }
-  if (!s.job || !s.net) return { label, ok: false, detail: 'no está instalado en Supabase (pg_cron y pg_net)' }
-  if (!s.last_tick) return { label, ok: true, detail: 'instalado; aún no ha tenido que llamar' }
-  const answered = s.last_used !== null && Date.parse(s.last_used) >= Date.parse(s.last_tick)
-  return { label, ok: answered, detail: answered ? `última llamada atendida: ${s.last_used}` : `la última llamada (${s.last_tick}) no llegó a la app` }
+interface ClockStatus {
+  job: boolean
+  net: boolean
+  last_tick: string | null
+  last_used: string | null
+  test: { waiting: boolean; sent: string | null; answered: string | null; http: number | null }
 }
 
 export async function GET(req: Request) {
@@ -29,8 +25,14 @@ export async function GET(req: Request) {
   if (!supabaseAdmin) return NextResponse.json(NO_ADMIN, { status: 500 })
   const { store, accounts } = createControlCenter(supabaseAdmin, new URL(req.url).origin)
   try {
+    // Estado del reloj, para seguir su prueba.
+    if (new URL(req.url).searchParams.has('clock')) {
+      const { data, error } = await supabaseAdmin.rpc('extraction_clock_status')
+      if (error) return NextResponse.json({ error: 'No se pudo consultar el reloj: revisa que esté aplicada 20261229120000.' }, { status: 503 })
+      return NextResponse.json(data as ClockStatus)
+    }
     // Verificación en seco: solo lee, por eso también funciona en vistas previas.
-    if (new URL(req.url).searchParams.has('verify')) return NextResponse.json({ lines: [...(await accounts.verify()), await clockLine()] })
+    if (new URL(req.url).searchParams.has('verify')) return NextResponse.json({ lines: await accounts.verify() })
     const [list, history] = await Promise.all([accounts.list(), store.history()])
     return NextResponse.json({
       accounts: list,

@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
 import type { ApifyRunUsage } from './cost'
 import type { LaunchRequests } from './launch'
+import type { LedgerStore } from './ledger'
 import type { PlanRow, PlanStore } from './planner-service'
 import { usdPerPostFrom } from './control'
 import {
@@ -304,6 +305,10 @@ export function createPlanStore(admin: SupabaseClient): PlanStore {
       if (error) fail('extraction_plans (crear)', error)
       return data as unknown as PlanRow
     },
+    async savePlan(id, patch) {
+      const { error } = await admin.from('extraction_plans').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id)
+      if (error) fail('extraction_plans (guardar)', error)
+    },
     async finishPlan(id, status, reason) {
       const { error } = await admin.from('extraction_plans').update({ status, reason, updated_at: new Date().toISOString() }).eq('id', id)
       if (error) fail('extraction_plans (cerrar)', error)
@@ -317,7 +322,7 @@ export function createPlanStore(admin: SupabaseClient): PlanStore {
       const ended = runIds.length > 0 ? await admin.from('apify_sync_runs').select('apify_run_id').in('apify_run_id', runIds).neq('status', 'running') : null
       if (ended?.error) fail('apify_sync_runs (plan)', ended.error)
       const done = new Set((ended?.data ?? []).map((r) => r.apify_run_id as string))
-      return rows.map((r) => ({ batch: r.plan_batch, created_at: r.created_at, finished: Boolean(r.completed_at) || r.status === 'failed' || (r.apify_run_id !== null && done.has(r.apify_run_id)) }))
+      return rows.map((r) => ({ batch: r.plan_batch, started: r.status !== 'failed', created_at: r.created_at, finished: Boolean(r.completed_at) || r.status === 'failed' || (r.apify_run_id !== null && done.has(r.apify_run_id)) }))
     },
     async gaps() {
       const { data, error } = await admin.from('fb_group_checkpoints').select('group_key, recovery_from').eq('needs_recovery', true).not('recovery_from', 'is', null)
@@ -327,13 +332,47 @@ export function createPlanStore(admin: SupabaseClient): PlanStore {
   }
 }
 
+const openReserves = (admin: SupabaseClient, accountId: string) =>
+  admin
+    .from('import_requests')
+    .select('id, apify_run_id, created_at, max_cost_usd, cost_usd, cost_since, other_usage_usd')
+    .eq('account_id', accountId)
+    .in('status', ['launching', 'linked'])
+    .is('settled_at', null)
+    .order('created_at', { ascending: true })
+
+/** Reservas de crédito, sobre las mismas solicitudes. */
+export function createLedgerStore(admin: SupabaseClient): LedgerStore {
+  const base = createSupabaseSyncStore(admin)
+  const set = async (ids: string[], patch: Record<string, unknown>) => {
+    const { error } = await admin.from('import_requests').update(patch).in('id', ids)
+    if (error) fail('import_requests (conciliar)', error)
+  }
+  return {
+    async openReserves(accountId) {
+      const { data, error } = await openReserves(admin, accountId)
+      if (error) fail('import_requests (reservas)', error)
+      return (data ?? []).map((r) => ({ id: r.id as string, runId: r.apify_run_id as string | null, createdAt: r.created_at as string, costUsd: r.cost_usd === null ? null : Number(r.cost_usd), costSince: r.cost_since as string | null, otherUsd: Number(r.other_usage_usd ?? 0) }))
+    },
+    async knownRuns(runIds) {
+      const { data, error } = await admin.from('import_requests').select('apify_run_id').in('apify_run_id', runIds)
+      if (error) fail('import_requests (corridas)', error)
+      return new Set((data ?? []).map((r) => r.apify_run_id as string))
+    },
+    link: base.linkLaunchRequest,
+    fail: base.failLaunchRequest,
+    observeCost: (id, costUsd, at) => set([id], { cost_usd: costUsd, cost_since: at }),
+    settle: (ids) => set(ids, { settled_at: new Date().toISOString() }),
+  }
+}
+
 /** Solicitudes de extracción, cada una con su cuenta. */
 export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
   return {
     async create(r) {
       const { data, error } = await admin
         .from('import_requests')
-        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd } : {}), ...(r.plan ? { plan_id: r.plan.id, plan_batch: r.plan.batch } : {}) })
+        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd, other_usage_usd: r.otherUsd } : {}), ...(r.plan ? { plan_id: r.plan.id, plan_batch: r.plan.batch } : {}) })
         .select('id')
         .single()
       if (error || !data) fail('import_requests (crear)', error)
@@ -353,29 +392,11 @@ export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
       if (error) fail('import_requests (en curso)', error)
       return (count ?? 0) > 0
     },
-    async committedUsd(accountId, exceptId) {
+    async committedUsd(accountId) {
       if (!accountId) return 0
-      let query = admin
-        .from('import_requests')
-        .select('id, max_cost_usd')
-        .eq('account_id', accountId)
-        .in('status', ['launching', 'linked'])
-        .is('completed_at', null)
-        // Pasadas 6 h ya terminó (el Actor corre como máximo 5) y su costo está en el consumo.
-        .gte('created_at', new Date(Date.now() - 6 * 3_600_000).toISOString())
-      if (exceptId) query = query.neq('id', exceptId)
-      const { data, error } = await query
-      if (error) fail('import_requests (comprometido)', error)
+      const { data, error } = await openReserves(admin, accountId)
+      if (error) fail('import_requests (reservas)', error)
       return (data ?? []).reduce((n, r) => n + Number(r.max_cost_usd ?? 0), 0)
-    },
-    async setMaxCost(id, usd) {
-      const { error } = await admin.from('import_requests').update({ max_cost_usd: usd }).eq('id', id)
-      if (error) fail('import_requests (costo máximo)', error)
-    },
-    async recoveryStillNeeded(requestId) {
-      const { data, error } = await admin.rpc('recovery_still_needed', { p_request_id: requestId })
-      if (error) fail('recovery_still_needed', error)
-      return data === true
     },
   }
 }

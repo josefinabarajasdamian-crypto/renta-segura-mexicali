@@ -116,7 +116,7 @@ export interface Limits {
 
 export interface MonthlyUsage {
   usedUsd: number
-  /** Consumo máximo que permite Apify en el ciclo. */
+  /** El menor entre el máximo que permite Apify y el crédito incluido en el plan. */
   limitUsd: number | null
   cycleStart: string | null
   cycleEnd: string | null
@@ -321,21 +321,22 @@ export function createApifyControl(token: string, taskId: string, opts: { fetchI
     },
 
     async monthlyUsage() {
-      const body = await call<{
+      // Junto al límite se lee el crédito incluido en el plan: pasar de él se cobra aparte.
+      const [body, me] = await Promise.all([call<{
         data?: {
           monthlyUsageCycle?: { startAt?: string; endAt?: string }
           limits?: { maxMonthlyUsageUsd?: number }
           current?: { monthlyUsageUsd?: number }
         }
-      }>('/users/me/limits')
+      }>('/users/me/limits'), call<{ data?: { plan?: { monthlyUsageCreditsUsd?: number } | null } }>('/users/me')])
       const usedUsd = body.data?.current?.monthlyUsageUsd
       if (typeof usedUsd !== 'number' || !Number.isFinite(usedUsd)) {
         throw new ControlError('Apify no devolvió el consumo mensual', 502)
       }
-      const limitUsd = body.data?.limits?.maxMonthlyUsageUsd
+      const caps = [body.data?.limits?.maxMonthlyUsageUsd, me.data?.plan?.monthlyUsageCreditsUsd].filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
       return {
         usedUsd,
-        limitUsd: typeof limitUsd === 'number' && Number.isFinite(limitUsd) ? limitUsd : null,
+        limitUsd: caps.length > 0 ? Math.min(...caps) : null,
         cycleStart: body.data?.monthlyUsageCycle?.startAt ?? null,
         cycleEnd: body.data?.monthlyUsageCycle?.endAt ?? null,
       }
@@ -349,22 +350,23 @@ export function createApifyControl(token: string, taskId: string, opts: { fetchI
  * no cabe entero en lo que queda, descontando lo comprometido en corridas que
  * aún no aparecen en el consumo.
  */
-export async function assertBudget(o: {
+export function assertBudget(o: {
   limits: Limits
-  control: Pick<ApifyControl, 'monthlyUsage'>
+  /** Consumo conciliado (ledger.ts); null si no se pudo leer. */
+  usage: MonthlyUsage | null
   volume: Volume
   usdPerPost: number
-  /** Costo máximo de corridas lanzadas que siguen en curso. */
+  /** Reservas de corridas cuyo cargo aún no se concilia. */
   committedUsd: number
-}): Promise<{ leftUsd: number; cycleEnd: string | null }> {
-  const budget = evaluateBudget(o.limits, await o.control.monthlyUsage().catch(() => null))
+}): { leftUsd: number; cycleEnd: string | null } {
+  const budget = evaluateBudget(o.limits, o.usage)
   const blocked = launchBlockReason(o.limits, budget)
   // 'unverified' es pasajero: el planificador lo reintenta. Un tope alcanzado, no.
   if (blocked) throw new ControlError(blocked, 409, undefined, budget.status === 'desconocido' ? 'unverified' : 'launch_blocked')
   const left = (remainingUsd(budget) ?? 0) - o.committedUsd
   const max = maxRunCostUsd(o.volume, o.usdPerPost) ?? 0
   if (max > left) {
-    const pending = o.committedUsd > 0 ? ` (descontando ${usd(o.committedUsd)} de corridas en curso)` : ''
+    const pending = o.committedUsd > 0 ? ` (descontando ${usd(o.committedUsd)} reservados a corridas sin conciliar)` : ''
     throw new ControlError(
       `Puede costar hasta ${usd(max)} y solo quedan ${usd(Math.max(0, left))}${pending}. No se lanzó nada.`,
       409,

@@ -14,9 +14,11 @@ export async function POST(req: Request) {
   if (isPreview() || !supabaseAdmin) return NextResponse.json({ error: 'No disponible' }, { status: 409 })
   const body = (await req.json().catch(() => null)) as { token?: unknown } | null
   if (typeof body?.token !== 'string' || body.token.length > 200) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
-  const { data: valid, error } = await supabaseAdmin.rpc('consume_extraction_tick', { p_token: body.token })
+  const { data: purpose, error } = await supabaseAdmin.rpc('consume_extraction_tick', { p_token: body.token })
   if (error) return NextResponse.json({ error: 'No disponible' }, { status: 503 })
-  if (valid !== true) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
+  // Prueba del reloj: llegar hasta aquí era todo. No consulta Apify ni lanza nada.
+  if (purpose === 'prueba') return NextResponse.json({ state: 'prueba' })
+  if (purpose !== 'trabajo') return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
 
   let step: { state: string; detail?: string }
   try {
