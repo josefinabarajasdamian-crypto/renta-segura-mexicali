@@ -126,3 +126,11 @@ test('simulación de 30 días: el planificador supera al reparto parejo con el m
   assert.ok(out.plan.useful > out.hoy.useful * 1.3)
   assert.ok(out.cincoPlan.useful > out.cincoParejo.useful * 1.3)
 })
+
+test('a medio día: lo ya pedido se respeta, no se repite y el resto va a los demás', () => {
+  const p = plan([CASAS, SOLO], { visited: new Map([['casas', 3]]), maxPosts: 18 })
+  assert.equal(got(p).casas, 3, 'no recibe más hoy')
+  assert.deepEqual(p.batches.map((b) => b.groups), [['solo']])
+  assert.ok(got(p).solo >= 12, 'lo que queda del día se aprovecha')
+  assert.ok(got(p).casas + got(p).solo <= 18)
+})
