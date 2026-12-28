@@ -11,6 +11,18 @@ export const maxDuration = 60
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const NO_ADMIN = { error: 'Falta configurar SUPABASE_SERVICE_ROLE_KEY.' }
 
+/** El reloj que llama al planificador: instalado y con qué fue lo último que hizo. */
+async function clockLine() {
+  const label = 'Reloj del plan diario'
+  const { data, error } = (await supabaseAdmin?.rpc('extraction_clock_status')) ?? { data: null, error: true }
+  if (error || !data) return { label, ok: false, detail: 'no se pudo consultar; revisa que esté aplicada 20261229120000' }
+  const s = data as { job: boolean; net: boolean; last_tick: string | null; last_used: string | null }
+  if (!s.job || !s.net) return { label, ok: false, detail: 'no está instalado en Supabase (pg_cron y pg_net)' }
+  if (!s.last_tick) return { label, ok: true, detail: 'instalado; aún no ha tenido que llamar' }
+  const answered = s.last_used !== null && Date.parse(s.last_used) >= Date.parse(s.last_tick)
+  return { label, ok: answered, detail: answered ? `última llamada atendida: ${s.last_used}` : `la última llamada (${s.last_tick}) no llegó a la app` }
+}
+
 export async function GET(req: Request) {
   const auth = await requireAdmin()
   if (auth.denied) return auth.denied
@@ -18,7 +30,7 @@ export async function GET(req: Request) {
   const { store, accounts } = createControlCenter(supabaseAdmin, new URL(req.url).origin)
   try {
     // Verificación en seco: solo lee, por eso también funciona en vistas previas.
-    if (new URL(req.url).searchParams.has('verify')) return NextResponse.json({ lines: await accounts.verify() })
+    if (new URL(req.url).searchParams.has('verify')) return NextResponse.json({ lines: [...(await accounts.verify()), await clockLine()] })
     const [list, history] = await Promise.all([accounts.list(), store.history()])
     return NextResponse.json({
       accounts: list,

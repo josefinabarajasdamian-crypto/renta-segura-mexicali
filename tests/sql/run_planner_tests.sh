@@ -19,8 +19,10 @@ O=$(q "select id from apify_accounts")
 q "select init_apify_extraction('{\"actor_id\":\"a\",\"input\":{\"resultsLimit\":9,\"onlyPostsNewerThan\":\"1500 minutes\"},\"cron\":\"0 0 * * *\",\"timezone\":\"America/Tijuana\",\"default_budget_usd\":4}','[{\"group_key\":\"g:a\",\"url\":\"https://www.facebook.com/groups/a\"},{\"group_key\":\"g:b\",\"url\":\"https://www.facebook.com/groups/b\"}]')" >/dev/null
 
 V=$(q "select version from apify_extraction_config")
-q "update apify_extraction_config set run_hour=9"; eq "$(q "select version from apify_extraction_config")" "$V" "cambiar la hora no obliga a sincronizar la Task"
+q "update apify_extraction_config set run_hour=9; update apify_extraction_config set run_hour=9, planner_enabled=false, updated_by='x'"; eq "$(q "select version from apify_extraction_config")" "$V" "cambiar la hora no obliga a sincronizar la Task"
 q "update fb_groups set priority=3 where group_key='g:b'"; eq "$(q "select version > $V from apify_extraction_config")" t "cambiar un grupo sí"
+V=$(q "select version from apify_extraction_config")
+q "update apify_extraction_config set input=input"; eq "$(q "select version - $V from apify_extraction_config")" 1 "cambiar la configuración también, una vez"
 denied "prioridad fuera de rango" "update fb_groups set priority=9"
 
 # --- Rendimiento ---

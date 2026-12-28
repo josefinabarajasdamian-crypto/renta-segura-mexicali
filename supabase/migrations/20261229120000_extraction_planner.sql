@@ -20,17 +20,10 @@ alter table public.apify_extraction_config add column if not exists recovery_sha
 alter table public.apify_extraction_config add column if not exists overhead_usd_per_post numeric not null default 0 check (overhead_usd_per_post >= 0);
 alter table public.apify_extraction_config add column if not exists app_url text check (app_url ~ '^https://');
 -- La versión indica si la Task está al día: encender el plan o cambiar su hora no
--- la afecta. Cualquier otro cambio, incluido el aviso de fb_groups, sí.
-create or replace function public.bump_apify_extraction_config() returns trigger
-language plpgsql set search_path = '' as $$
-begin
-  if (new.planner_enabled, new.run_hour, new.exploration_share, new.recovery_share, new.overhead_usd_per_post)
-     is not distinct from (old.planner_enabled, old.run_hour, old.exploration_share, old.recovery_share, old.overhead_usd_per_post) then
-    new.version := old.version + 1;
-  end if;
-  new.updated_at := now();
-  return new;
-end $$;
+-- la afecta, así que esas columnas no la suben. fb_groups avisa por updated_at.
+create or replace trigger apify_extraction_config_version
+  before update of actor_id, input, task_options, cron, timezone, default_budget_usd, restored_at, updated_at on public.apify_extraction_config
+  for each row execute function public.bump_apify_extraction_config();
 -- 1 baja, 2 normal, 3 alta.
 alter table public.fb_groups add column if not exists priority smallint not null default 2 check (priority between 1 and 3);
 

@@ -1,14 +1,14 @@
 # Centro de control de la extracción
 
-Renta Segura guarda en Supabase qué se extrae; Apify solo lo ejecuta. Todo se administra en **Panel → Revisar importados → Supervisión de extracciones**. No hace falta entrar a Apify ni a Vercel.
+Renta Segura guarda en Supabase qué se extrae y decide cuándo y cuánto (`planificador.md`); Apify solo lo ejecuta. Todo se administra en **Panel → Revisar importados → Supervisión de extracciones**. No hace falta entrar a Apify ni a Vercel.
 
 ## Puesta en marcha
 
-1. Aplicar en Supabase, en orden, `20261227120000_apify_accounts.sql` y `20261228120000_apify_provisioning.sql`. Son idempotentes y aditivas: el código anterior sigue funcionando con ellas aplicadas.
+1. Aplicar en Supabase, en orden, `20261227120000_apify_accounts.sql`, `20261228120000_apify_provisioning.sql` y `20261229120000_extraction_planner.sql`. Son idempotentes y aditivas: el código anterior sigue funcionando con ellas aplicadas.
 2. Desplegar.
 3. Abrir el panel. La primera vez toma la configuración de la Task en uso, la valida contra el esquema del Actor y guarda un respaldo en `apify_extraction_config.initial_state`. Después lleva a esa Task los enlaces en su forma corta y el tope de costo por corrida.
 
-Si se despliega sin la segunda migración, la extracción sigue con las variables de Vercel y el panel avisa qué falta.
+Si se despliega sin alguna migración, el panel avisa cuál falta y no se lanza el plan diario.
 
 ## Conectar una cuenta
 
@@ -18,9 +18,9 @@ Se pega el token, se confirma la autorización y se pulsa **Conectar y activar**
 
 1. obtiene la identidad y el nombre, y cifra el token en Vault;
 2. comprueba que el Actor esté disponible, use permisos limitados y acepte la configuración (esquema publicado y validador de Apify);
-3. crea la Task, el webhook y el horario **en pausa**, y los verifica leyéndolos;
+3. crea la Task y el webhook, y los verifica leyéndolos. No crea horarios en Apify;
 4. revisa el presupuesto;
-5. pausa la cuenta anterior, confirma en Apify que quedó en pausa, cambia y enciende.
+5. pausa la cuenta anterior, confirma en Apify que quedó en pausa, cambia y enciende el plan diario.
 
 | Situación | Qué pasa |
 |---|---|
@@ -30,17 +30,17 @@ Se pega el token, se confirma la autorización y se pulsa **Conectar y activar**
 | No se puede confirmar el estado de la anterior | **No se cambia.** Si su token venció, se guarda uno vigente en Editar |
 | Falla el encendido | Ninguna cuenta queda gastando; se reintenta |
 
-El token debe poder crear Tasks, Schedules y webhooks: el personal por defecto puede.
+El token debe poder leer Schedules y crear Tasks y webhooks: el personal por defecto puede.
 
 ## Grupos de Facebook
 
 Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma clave de los checkpoints y de la cola.
 
-- **Agregar:** pegar el enlace. Se muestra el costo antes de guardar. Los enlaces cortos `/share/…` no sirven: hay que abrirlos y copiar la dirección.
-- **Pausar, reactivar, eliminar, nombre y máximo:** se llevan solos a la cuenta activa. Las demás los reciben al activarse.
+- **Agregar:** pegar el enlace. No sube el gasto: comparte el presupuesto, empezando con una muestra. Los enlaces cortos `/share/…` no sirven: hay que abrirlos y copiar la dirección.
+- **Pausar, reactivar, eliminar, nombre, prioridad y máximo:** se llevan solos a la cuenta activa. Las demás los reciben al activarse.
 - **Eliminar** conserva publicaciones, historial y deduplicación.
 - **Reactivar** tras más de un día empieza de cero: no intenta recuperar (ni pagar) el hueco.
-- **Máximo propio:** el Actor usa un solo máximo por corrida, así que cada máximo distinto es otra corrida del mismo horario. Se admiten dos a la vez, por la memoria de las cuentas gratuitas.
+- **Máximo propio:** tope de publicaciones por corrida para ese grupo. En automático lo decide el planificador.
 - **Sin grupos activos** la extracción se pausa.
 - Si Apify no responde, el cambio queda guardado y se reintenta al abrir el panel.
 - El detalle por corrida de cada grupo empieza con la primera extracción posterior a esta versión.
@@ -50,17 +50,18 @@ Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma c
 | Control | Cuándo actúa |
 |---|---|
 | Bloqueo, sin poder confirmar | Tope alcanzado; consumo que no se puede verificar; o costo máximo que no cabe entero en lo que queda |
-| Advertencia, se puede confirmar | Las corridas que faltan del ciclo pueden no caber, o un cambio de grupos, frecuencia o máximo rebasa el tope mensual |
+| Advertencia, se puede confirmar | Una extracción manual que gasta más del doble de lo que toca por día |
+| Reparto diario | El plan nunca pasa de lo que queda entre los días que faltan del ciclo |
 | Recuperación automática | Se comprueba otra vez con el bloqueo tomado: si otra corrida cerró el hueco o el grupo se pausó, no se paga |
-| Tope por corrida | Lo aplica Apify (`maxTotalChargeUsd`), también a las programadas |
-| Corte automático | Tras cada corrida, si se llegó al tope, la siguiente ya no cabe o no se puede verificar el consumo |
+| Tope por corrida | Lo aplica Apify (`maxTotalChargeUsd`) |
+| Corte | Si el saldo no alcanza, el plan del día se detiene y queda el motivo |
 
 "Lo que queda" es el menor entre tu tope y el límite de Apify, menos lo consumido y menos el costo autorizado a corridas que siguen en curso.
 
 - Si una corrida se detiene por su tope, sus grupos no se dan por cubiertos.
 - Un lanzamiento sin respuesta nunca se repite: se busca entre las corridas nuevas y, si no aparece, se espera al webhook.
-- El corte nunca reactiva: al renovarse el ciclo hay que activar en el panel.
-- `APIFY_LAUNCHES_DISABLED=1` en Vercel frena los lanzamientos de la app, no el horario.
+- Al renovarse el ciclo el plan diario continúa solo, con el nuevo saldo, si la extracción estaba activa. Nunca se amplía un plan ni un límite.
+- `APIFY_LAUNCHES_DISABLED=1` en Vercel frena todos los lanzamientos, también el plan diario.
 - "Procesar pendientes" no gasta crédito de Apify.
 
 ## Verificación
@@ -69,7 +70,7 @@ Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma c
 
 ## Concurrencia
 
-Cambios de cuenta, grupos, extracciones manuales y recuperaciones usan un mismo bloqueo (`apify-account-ops`, en `apify_sync_locks`, 90 s). El cambio de cuenta exige además, en la base, tener ese bloqueo y que la activa siga siendo la comprobada.
+Cambios de cuenta, grupos, extracciones manuales, plan diario y recuperaciones usan un mismo bloqueo (`apify-account-ops`, en `apify_sync_locks`, 90 s). El cambio de cuenta exige además, en la base, tener ese bloqueo y que la activa siga siendo la comprobada.
 
 ## Seguridad
 
@@ -81,5 +82,5 @@ Cambios de cuenta, grupos, extracciones manuales y recuperaciones usan un mismo 
 ## Volver atrás
 
 - **De cuenta:** elegir la principal y pulsar "Conectar y activar" (o "Cambiar sin reactivar").
-- **De código:** desplegar la versión anterior; las tablas y columnas nuevas quedan sin uso. La Task conserva los grupos y el horario del último cambio.
+- **De código:** desplegar la versión anterior; las tablas y columnas nuevas quedan sin uso. Ver `respaldo-y-reversion.md`.
 - **De configuración:** los valores originales están en `apify_extraction_config.initial_state`.

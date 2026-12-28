@@ -79,7 +79,7 @@ export function toControlError(err: unknown): ControlError {
     if (err.code === '55000') return new ControlError('No se puede eliminar la cuenta original ni la que está activa.')
     if (err.code === '55P03' || err.code === '40001') return new ControlError('Otra operación cambió la cuenta activa. No se activó nada; actualiza y vuelve a intentarlo.')
     if (['42P01', '42703', 'PGRST202', 'PGRST205'].includes(err.code ?? '')) {
-      return new ControlError('Falta aplicar la migración de cuentas (20261227120000_apify_accounts.sql y 20261228120000_apify_provisioning.sql) en Supabase.', 503)
+      return new ControlError('Falta aplicar la migración de cuentas (20261227120000, 20261228120000 y 20261229120000) en Supabase.', 503)
     }
     return new ControlError('No se pudo acceder a la base de datos.', 502)
   }

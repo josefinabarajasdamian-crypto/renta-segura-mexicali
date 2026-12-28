@@ -56,3 +56,21 @@ Si la app no respondiera, los valores están en:
 ```sql
 select initial_state -> 'input', initial_state -> 'schedule' from public.apify_extraction_config;
 ```
+
+## 6. Planificador central
+
+`20261229120000_extraction_planner.sql` instala `pg_cron` y `pg_net` y un trabajo que cada hora pregunta si hay algo que hacer. Mientras el plan esté apagado no llama a nadie.
+
+**Pausar:** botón *Pausar extracción*. Si la app no respondiera:
+```sql
+update public.apify_extraction_config set planner_enabled = false;
+```
+
+**Volver a los horarios de Apify:**
+
+1. Pausar la extracción en el panel.
+2. Vercel → *Instant Rollback* al despliegue anterior al planificador.
+3. En ese panel, elegir la cuenta y «Conectar y activar»: vuelve a crear o encender su horario.
+4. Opcional, quitar el reloj: `select cron.unschedule('renta-segura-extraccion');`
+
+Las tablas y columnas se quedan; el código anterior no las usa. Si se revierte sin pausar antes, tampoco se gasta: el horario de Apify quedó apagado y el reloj no encuentra a quién llamar.
