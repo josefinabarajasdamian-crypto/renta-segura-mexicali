@@ -14,7 +14,10 @@ ok() { echo "ok - $1"; }
 fail() { echo "FAIL $1"; exit 1; }
 eq() { [ "$1" = "$2" ] || fail "$3 (esperado '$2', obtenido '$1')"; ok "$3"; }
 denied() { if q "$2" >/dev/null 2>&1; then fail "$1"; fi; ok "$1"; }
+$P -c "insert into apify_extraction_config (actor_id,input,cron,timezone) values ('a','{\"resultsLimit\":9,\"onlyPostsNewerThan\":\"1 day\"}','0 0 * * *','UTC')"
 for _ in 1 2; do $P -f $M/20261229120000_extraction_planner.sql 2>/dev/null; done; ok "migración aplicada dos veces"
+eq "$(q "select timezone from apify_extraction_config")" America/Tijuana "el plan usa la hora local, no la del horario heredado"
+$P -c "delete from apify_extraction_config"
 O=$(q "select id from apify_accounts")
 q "select init_apify_extraction('{\"actor_id\":\"a\",\"input\":{\"resultsLimit\":9,\"onlyPostsNewerThan\":\"1500 minutes\"},\"cron\":\"0 0 * * *\",\"timezone\":\"America/Tijuana\",\"default_budget_usd\":4}','[{\"group_key\":\"g:a\",\"url\":\"https://www.facebook.com/groups/a\"},{\"group_key\":\"g:b\",\"url\":\"https://www.facebook.com/groups/b\"}]')" >/dev/null
 

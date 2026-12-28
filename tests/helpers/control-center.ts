@@ -53,7 +53,7 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
       used: 5,
       tasks: [{ id: 'taskO', name: 'original', actId: 'actor1', options: { build: 'latest', memoryMbytes: 4096 }, input: { startUrls: [{ url: `${G1}/?ref=share` }, { url: G2 }], resultsLimit: 9, onlyPostsNewerThan: '1500 minutes', viewOption: 'CHRONOLOGICAL', cookies: 'no-debe-copiarse' } }],
       webhooks: [{ id: 'whO', requestUrl: 'https://renta/api/webhooks/apify', condition: { actorId: 'actor1' }, eventTypes: ['ACTOR.RUN.SUCCEEDED'] }],
-      schedules: [{ id: 'schO', name: 'diario', isEnabled: true, cronExpression: '0 0 * * *', timezone: 'America/Tijuana', actions: [{ type: 'RUN_ACTOR_TASK', actorTaskId: 'taskO' }] }],
+      schedules: [{ id: 'schO', name: 'diario', isEnabled: true, cronExpression: '0 0 * * *', timezone: 'UTC', actions: [{ type: 'RUN_ACTOR_TASK', actorTaskId: 'taskO' }] }],
     },
     [TOKEN_B]: empty('userB'),
     [TOKEN_C]: empty('userC'),
@@ -218,13 +218,13 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
   }
 
   // ---- Lanzamientos ----
-  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean; max?: number; plan?: { id: string; batch: number }; at: number; settled?: boolean; cost?: number; since?: string; other: number }> = []
+  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean; max?: number; plan?: { id: string; batch: number }; at: number; settled?: boolean; cost?: number; since?: string; other: number; usage: number }> = []
   const launchRequests: LaunchRequests = {
     create: async (r) => {
       if (r.plan && requests.some((q) => q.plan?.id === r.plan?.id && q.plan?.batch === r.plan?.batch)) throw new AccountStoreError('x', { code: '23505' })
       // Como la barrera de la base.
       if (r.kind !== 'manual' && !db.project?.config.planner_enabled) throw new AccountStoreError('x', { code: '55000' })
-      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input, max: r.maxCostUsd, other: r.otherUsd, plan: r.plan, at: clock.now })
+      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input, max: r.maxCostUsd, other: r.otherUsd, usage: r.usageUsd, plan: r.plan, at: clock.now })
       return `req${requests.length}`
     },
     link: async (id, runId) => void Object.assign(requests.find((r) => r.id === id) as object, { status: 'linked', runId }),
@@ -234,7 +234,7 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
   }
   const req = (id: string) => requests.find((r) => r.id === id) as (typeof requests)[number]
   const ledger: LedgerStore = {
-    openReserves: async (accountId) => requests.filter((r) => r.accountId === accountId && r.status !== 'failed' && !r.settled).map((r) => ({ id: r.id, runId: r.runId ?? null, createdAt: new Date(r.at).toISOString(), costUsd: r.cost ?? null, costSince: r.since ?? null, otherUsd: r.other })),
+    openReserves: async (accountId) => requests.filter((r) => r.accountId === accountId && r.status !== 'failed' && !r.settled).map((r) => ({ id: r.id, runId: r.runId ?? null, createdAt: new Date(r.at).toISOString(), costUsd: r.cost ?? null, costSince: r.since ?? null, otherUsd: r.other, usageUsd: r.usage })),
     knownRuns: async (ids) => new Set(requests.flatMap((r) => (r.runId && ids.includes(r.runId) ? [r.runId] : []))),
     link: async (id, runId) => launchRequests.link(id, runId),
     observeCost: async (id, cost, since) => void Object.assign(req(id), { cost, since }),

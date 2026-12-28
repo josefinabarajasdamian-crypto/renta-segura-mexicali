@@ -192,7 +192,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
       controlFor(account.token, task.id).listTaskSchedules(),
       loadActorSchema(api, task.actId),
     ])
-    // Solo para la copia de respaldo y la zona horaria: decidir cuándo es del planificador.
+    // Solo para la copia de respaldo y la ventana inicial: decidir cuándo es del planificador.
     const schedule = schedules[0] ?? null
     const { startUrls, ...rest } = pickSchemaFields(schema, raw)
     const groups = (Array.isArray(startUrls) ? startUrls : []).map((u) => parseGroupUrl(typeof u === 'string' ? u : (u as { url?: unknown })?.url))
@@ -221,7 +221,8 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         input,
         task_options: Object.fromEntries(Object.entries({ build, timeoutSecs, memoryMbytes }).filter(([, v]) => v !== undefined && v !== null)),
         cron: schedule?.cron || '0 0 * * *',
-        timezone: schedule?.timezone ?? 'America/Tijuana',
+        // La hora del plan es la local del proyecto, no la del antiguo horario.
+        timezone: 'America/Tijuana',
         default_budget_usd: await proposedBudget(await store.list()),
       },
     }

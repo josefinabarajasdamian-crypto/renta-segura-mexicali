@@ -18,6 +18,9 @@ alter table public.apify_extraction_config add column if not exists exploration_
 alter table public.apify_extraction_config add column if not exists recovery_share numeric not null default 0.10 check (recovery_share between 0 and 0.5);
 -- Costo propio por publicación (clasificación y fotos). 0 en los planes gratuitos de Gemini y Supabase.
 alter table public.apify_extraction_config add column if not exists overhead_usd_per_post numeric not null default 0 check (overhead_usd_per_post >= 0);
+-- La hora del plan es la de Mexicali, sin importar la zona del antiguo horario de Apify
+-- (que queda guardada en initial_state).
+update public.apify_extraction_config set timezone = 'America/Tijuana' where timezone <> 'America/Tijuana';
 alter table public.apify_extraction_config add column if not exists app_url text check (app_url ~ '^https://');
 -- La versión indica si la Task está al día: encender el plan o cambiar su hora no
 -- la afecta, así que esas columnas no la suben. fb_groups avisa por updated_at.
@@ -71,6 +74,7 @@ alter table public.import_requests add column if not exists cost_usd numeric che
 alter table public.import_requests add column if not exists cost_since timestamptz;
 -- Consumo ajeno a corridas al reservar: no debe confundirse con el cargo de la corrida.
 alter table public.import_requests add column if not exists other_usage_usd numeric;
+alter table public.import_requests add column if not exists usage_usd numeric;
 alter table public.import_requests add column if not exists settled_at timestamptz;
 -- Las anteriores a las reservas no autorizaron ningún costo.
 update public.import_requests set settled_at = now() where settled_at is null and max_cost_usd is null;

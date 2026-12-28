@@ -7,7 +7,7 @@ import { withOpsLock, type LockStore } from './ops-lock.ts'
 import { runCapUsd, runInputs, type Project, type RunInput } from './project.ts'
 
 export interface LaunchRequests {
-  create(r: { kind: 'manual' | 'scheduled'; plan?: { id: string; batch: number }; input: RunInput; accountId: string | null; maxCostUsd: number; otherUsd: number; from?: string; to?: string }): Promise<string>
+  create(r: { kind: 'manual' | 'scheduled'; plan?: { id: string; batch: number }; input: RunInput; accountId: string | null; maxCostUsd: number; otherUsd: number; usageUsd: number; from?: string; to?: string }): Promise<string>
   link(id: string, apifyRunId: string): Promise<void>
   fail(id: string): Promise<void>
   /** Una extracción manual de los últimos minutos que aún no termina. */
@@ -98,7 +98,7 @@ export async function launchInputs(
     // Se registra ANTES de lanzar: si el webhook llega primero, la reclama por su input.
     const cap = capWithin(input, price, leftUsd)
     leftUsd -= cap
-    const id = await deps.requests.create({ ...order, input, accountId: account.id, maxCostUsd: cap, otherUsd: usage?.otherUsd ?? 0 })
+    const id = await deps.requests.create({ ...order, input, accountId: account.id, maxCostUsd: cap, otherUsd: usage?.otherUsd ?? 0, usageUsd: usage?.reportedUsd ?? 0 })
     try {
       const runId = await startRun(account.token, taskId, input, cap, deps.fetchImpl)
       if (runId) {

@@ -13,11 +13,15 @@ export interface Reserve {
   costSince: string | null
   /** Consumo ajeno a corridas (almacenamiento…) que ya había al reservar. */
   otherUsd: number
+  /** Consumo mensual que informaba Apify al reservar. */
+  usageUsd: number
 }
 
 /** Consumo mensual que cuenta también lo cobrado que Apify aún no suma. */
 export interface AuditedUsage extends MonthlyUsage {
   otherUsd: number
+  /** Lo que informa Apify, sin ajustar. */
+  reportedUsd: number
 }
 
 export interface LedgerStore {
@@ -64,7 +68,7 @@ export async function reconcile(
   // Primero el consumo y después las corridas: así lo que falte por reflejarse
   // siempre queda del lado que retiene.
   const usage = await createApifyControl(account.token, taskId, { fetchImpl: o.fetchImpl }).monthlyUsage()
-  if (!account.id) return { ...usage, otherUsd: 0 }
+  if (!account.id) return { ...usage, otherUsd: 0, reportedUsd: usage.usedUsd }
   const reserves = await store.openReserves(account.id)
   const body = await createApifyCall(account.token, { fetchImpl: o.fetchImpl })<{ data?: { items?: Run[] } }>(`/actor-runs?limit=${PAGE}&desc=true`)
   const runs = body.data?.items ?? []
@@ -74,8 +78,13 @@ export async function reconcile(
   const inCycle = (r: Run) => !r.finishedAt || Date.parse(r.finishedAt) >= cycleStart
   const charged = runs.filter(inCycle).reduce((n, r) => n + (r.usageTotalUsd ?? 0), 0)
   // Lo ajeno a corridas no prueba que una corrida ya esté sumada: se descuenta.
-  const other = Math.max(0, ...reserves.filter((r) => Date.parse(r.createdAt) >= cycleStart).map((r) => r.otherUsd))
-  const reflected = usage.usedUsd + EPSILON >= charged + other
+  const current = reserves.filter((r) => Date.parse(r.createdAt) >= cycleStart)
+  const other = Math.max(0, ...current.map((r) => r.otherUsd))
+  // Apify retira de la lista las corridas viejas: además se exige que el consumo haya
+  // subido, desde la reserva más antigua, lo que costaron las corridas posteriores.
+  const oldest = current[0]
+  const since = oldest ? oldest.usageUsd + runs.filter((r) => Date.parse(r.startedAt) >= Date.parse(oldest.createdAt) - MIN).reduce((n, r) => n + (r.usageTotalUsd ?? 0), 0) : 0
+  const reflected = usage.usedUsd + EPSILON >= Math.max(charged + other, since)
 
   const settled: string[] = []
   for (const reserve of reserves) {
@@ -109,5 +118,5 @@ export async function reconcile(
     if (stable && (reflected || !inCycle(run))) settled.push(reserve.id)
   }
   if (settled.length > 0) await store.settle(settled)
-  return { ...usage, usedUsd: Math.max(usage.usedUsd, charged), otherUsd: Math.max(0, usage.usedUsd - charged) }
+  return { ...usage, usedUsd: Math.max(usage.usedUsd, charged), otherUsd: Math.max(0, usage.usedUsd - charged), reportedUsd: usage.usedUsd }
 }

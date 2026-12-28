@@ -242,6 +242,23 @@ test('RESERVA: un consumo previo ajeno a las corridas no se confunde con su carg
   assert.equal(await w.launchRequests.committedUsd(O), 0)
 })
 
+test('RESERVA: que Apify borre corridas viejas de su lista no la libera', async () => {
+  const w = await ready(2)
+  const old = { id: 'vieja', status: 'SUCCEEDED', startedAt: '2026-12-28T01:00:00Z', finishedAt: '2026-12-28T01:01:00Z', usageTotalUsd: 2, meta: { origin: 'SCHEDULER' } }
+  w.runs.push(old)
+  await w.manual()
+  const audit = () => reconcile(w.ledger, { id: O, token: TOKEN_O }, 'taskO', { now: w.clock.now, fetchImpl: w.plannerDeps.fetchImpl })
+  w.finishRuns(TOKEN_O, 0.1, false)
+  await audit()
+  w.runs.shift() // Apify ya no la lista
+  w.clock.now += HOUR
+  await audit()
+  assert.ok((await w.launchRequests.committedUsd(O)) > 0)
+  w.apify[TOKEN_O].used = 2.1
+  await audit()
+  assert.equal(await w.launchRequests.committedUsd(O), 0)
+})
+
 test('RESERVA: un costo que aún cambia, o en cero, no concilia', async () => {
   const w = await ready()
   await w.manual()

@@ -335,7 +335,7 @@ export function createPlanStore(admin: SupabaseClient): PlanStore {
 const openReserves = (admin: SupabaseClient, accountId: string) =>
   admin
     .from('import_requests')
-    .select('id, apify_run_id, created_at, max_cost_usd, cost_usd, cost_since, other_usage_usd')
+    .select('id, apify_run_id, created_at, max_cost_usd, cost_usd, cost_since, other_usage_usd, usage_usd')
     .eq('account_id', accountId)
     .in('status', ['launching', 'linked'])
     .is('settled_at', null)
@@ -352,7 +352,7 @@ export function createLedgerStore(admin: SupabaseClient): LedgerStore {
     async openReserves(accountId) {
       const { data, error } = await openReserves(admin, accountId)
       if (error) fail('import_requests (reservas)', error)
-      return (data ?? []).map((r) => ({ id: r.id as string, runId: r.apify_run_id as string | null, createdAt: r.created_at as string, costUsd: r.cost_usd === null ? null : Number(r.cost_usd), costSince: r.cost_since as string | null, otherUsd: Number(r.other_usage_usd ?? 0) }))
+      return (data ?? []).map((r) => ({ id: r.id as string, runId: r.apify_run_id as string | null, createdAt: r.created_at as string, costUsd: r.cost_usd === null ? null : Number(r.cost_usd), costSince: r.cost_since as string | null, otherUsd: Number(r.other_usage_usd ?? 0), usageUsd: Number(r.usage_usd ?? 0) }))
     },
     async knownRuns(runIds) {
       const { data, error } = await admin.from('import_requests').select('apify_run_id').in('apify_run_id', runIds)
@@ -372,7 +372,7 @@ export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
     async create(r) {
       const { data, error } = await admin
         .from('import_requests')
-        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd, other_usage_usd: r.otherUsd } : {}), ...(r.plan ? { plan_id: r.plan.id, plan_batch: r.plan.batch } : {}) })
+        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd, other_usage_usd: r.otherUsd, usage_usd: r.usageUsd } : {}), ...(r.plan ? { plan_id: r.plan.id, plan_batch: r.plan.batch } : {}) })
         .select('id')
         .single()
       if (error || !data) fail('import_requests (crear)', error)
