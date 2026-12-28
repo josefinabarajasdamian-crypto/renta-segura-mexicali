@@ -15,11 +15,14 @@ export class ControlError extends Error {
   readonly status: number
   /** Código HTTP que devolvió Apify, si el error viene de ahí. */
   readonly apifyStatus?: number
-  constructor(message: string, status = 409, apifyStatus?: number) {
+  /** Código para el panel (p. ej. budget_warning: se puede confirmar y repetir). */
+  readonly code?: string
+  constructor(message: string, status = 409, apifyStatus?: number, code?: string) {
     super(message)
     this.name = 'ControlError'
     this.status = status
     this.apifyStatus = apifyStatus
+    this.code = code
   }
 }
 
@@ -63,7 +66,7 @@ export function windowMinutesForInterval(hours: IntervalHours): number {
   return hours * 60 + (hours === 1 ? 10 : 60)
 }
 
-function relativeWindowMinutes(value: unknown): number | null {
+export function relativeWindowMinutes(value: unknown): number | null {
   const m = typeof value === 'string' ? value.trim().match(/^(\d+)\s*(minute|hour|day)s?$/i) : null
   if (!m) return null
   return Number(m[1]) * { minute: 1, hour: 60, day: 1440 }[m[2].toLowerCase() as 'minute' | 'hour' | 'day']
@@ -79,20 +82,21 @@ export function isResultsLimit(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_RESULTS_LIMIT
 }
 
-export interface TaskVolume {
-  /** null = la Task no define un máximo. */
-  resultsLimit: number | null
+/** Lo máximo que puede traer un ciclo (una corrida de cada grupo activo). */
+export interface Volume {
   groups: number
+  /** Corridas por ciclo: una por cada máximo distinto. */
+  runs: number
+  maxPosts: number
 }
 
 /**
  * Costo máximo de 30 días: Apify cobra por publicación, así que el tope es
- * grupos × publicaciones por grupo × corridas. Lo normal es gastar menos.
+ * publicaciones por ciclo × ciclos. Lo normal es gastar menos.
  */
-export function maxMonthlyCostUsd(volume: TaskVolume, intervalMinutes: number, usdPerPost: number): number | null {
-  if (volume.resultsLimit === null || volume.groups === 0 || intervalMinutes <= 0) return null
-  const runs = (30 * 1440) / intervalMinutes
-  return Math.round(volume.groups * volume.resultsLimit * runs * usdPerPost * 100) / 100
+export function maxMonthlyCostUsd(volume: Volume, intervalMinutes: number, usdPerPost: number): number | null {
+  if (volume.maxPosts === 0 || intervalMinutes <= 0) return null
+  return Math.round(((30 * 1440) / intervalMinutes) * volume.maxPosts * usdPerPost * 100) / 100
 }
 
 /** Medido en diciembre de 2026. Solo se usa mientras no haya corridas con costo registrado. */
@@ -106,23 +110,13 @@ export function usdPerPostFrom(runs: ReadonlyArray<{ posts_extracted: number; co
   return posts > 0 && usd > 0 ? usd / posts : FALLBACK_USD_PER_POST
 }
 
-/** Costo máximo de una corrida; null si la Task no define un máximo por grupo. */
-export function maxRunCostUsd(volume: TaskVolume | null, usdPerPost: number): number | null {
-  if (!volume || volume.resultsLimit === null || volume.groups === 0) return null
-  return volume.groups * volume.resultsLimit * usdPerPost
+/** Costo máximo de un ciclo de corridas; null si no hay nada que extraer o no se sabe. */
+export function maxRunCostUsd(volume: Volume | null, usdPerPost: number): number | null {
+  return volume && volume.maxPosts > 0 ? volume.maxPosts * usdPerPost : null
 }
 
-/** Máximo por grupo con "Desde" si la Task no define uno. */
+/** Máximo por grupo si la Task con la que se inicializa no define uno. */
 export const DEFAULT_RESULTS_LIMIT = 9
-
-/**
- * Input de una extracción manual. Con "Desde" respeta el máximo por grupo de la
- * Task (antes pedía 100 fijos). Sin fecha, la Task corre con su propio input.
- */
-export function manualRunInput(from: string | undefined, volume: TaskVolume | null): Record<string, unknown> {
-  if (!from) return {}
-  return { onlyPostsNewerThan: from, resultsLimit: volume?.resultsLimit ?? DEFAULT_RESULTS_LIMIT, viewOption: 'CHRONOLOGICAL' }
-}
 
 // ---- Presupuesto --------------------------------------------------------
 
@@ -143,7 +137,7 @@ export interface MonthlyUsage {
 }
 
 export interface BudgetState {
-  status: 'sin_tope' | 'ok' | 'cerca' | 'excedido' | 'desconocido' | 'invalido'
+  status: 'ok' | 'cerca' | 'excedido' | 'desconocido' | 'invalido'
   budgetUsd: number | null
   usage: MonthlyUsage | null
   autoPause: boolean
@@ -151,27 +145,41 @@ export interface BudgetState {
 
 const NEAR = 0.8
 
+/** Tope de una cuenta nueva si ninguna otra define uno (USD por ciclo). */
+export const DEFAULT_BUDGET_USD = 4
+
+/** Presupuesto propuesto para una cuenta nueva: el de la activa o, si no tiene, el de la original. */
+export function defaultBudgetUsd(accounts: ReadonlyArray<{ isActive: boolean; isOriginal: boolean; budgetUsd: number | null }>): number {
+  return accounts.find((a) => a.isActive)?.budgetUsd ?? accounts.find((a) => a.isOriginal)?.budgetUsd ?? DEFAULT_BUDGET_USD
+}
+
+/**
+ * El tope efectivo es el menor entre el tuyo y el límite que Apify aplica a la
+ * cuenta. Sin consumo verificado, o sin ningún límite conocido, el estado es
+ * 'desconocido': no se puede asegurar que un gasto quepa.
+ */
 export function evaluateBudget(limits: Limits, usage: MonthlyUsage | null): BudgetState {
   const { budgetUsd, autoPause } = limits
   const base = { usage, autoPause, budgetUsd }
   if (limits.invalid) return { ...base, status: 'invalido' }
-  if (budgetUsd === null) return { ...base, status: 'sin_tope' }
-  if (!usage) return { ...base, status: 'desconocido' }
-  const status = usage.usedUsd >= budgetUsd ? 'excedido' : usage.usedUsd >= budgetUsd * NEAR ? 'cerca' : 'ok'
+  const caps = [budgetUsd, usage?.limitUsd ?? null].filter((n): n is number => n !== null)
+  if (!usage || caps.length === 0) return { ...base, status: 'desconocido' }
+  const cap = Math.min(...caps)
+  const status = usage.usedUsd >= cap ? 'excedido' : usage.usedUsd >= cap * NEAR ? 'cerca' : 'ok'
   return { ...base, status }
 }
 
 /**
  * Motivo por el que NO se debe lanzar una corrida de pago, o null si se puede.
- * Con tope definido y consumo desconocido se bloquea: mejor no gastar a ciegas.
+ * Si el consumo no se puede verificar se bloquea siempre: nunca se gasta a ciegas.
  */
 export function launchBlockReason(limits: Limits, budget: BudgetState): string | null {
   if (limits.launchesDisabled) return 'Los lanzamientos están pausados (APIFY_LAUNCHES_DISABLED=1).'
   switch (budget.status) {
     case 'excedido':
-      return `Se alcanzó el tope mensual de $${budget.budgetUsd} USD (consumo: $${budget.usage?.usedUsd.toFixed(2)}).`
+      return `Se alcanzó el ${budget.budgetUsd !== null && (budget.usage?.limitUsd == null || budget.budgetUsd <= budget.usage.limitUsd) ? `tope mensual de $${budget.budgetUsd}` : `límite de Apify de $${budget.usage?.limitUsd}`} USD (consumo: $${budget.usage?.usedUsd.toFixed(2)}).`
     case 'desconocido':
-      return 'No se pudo consultar el consumo de Apify y hay un tope definido. Intenta de nuevo.'
+      return 'No se pudo verificar el consumo de Apify, así que no se gasta nada. Intenta de nuevo.'
     case 'invalido':
       return 'APIFY_MONTHLY_BUDGET_USD no es un número válido.'
     default:
@@ -189,23 +197,19 @@ export function remainingUsd(budget: BudgetState): number | null {
 const usd = (n: number) => `$${n.toFixed(2)}`
 
 /**
- * Advertencia (no bloqueo) si una corrida, o las que quedan del ciclo, pueden
+ * Advertencia (no bloqueo): las corridas programadas que faltan del ciclo pueden
  * superar lo disponible. Usa el costo MÁXIMO: lo normal es gastar menos.
  */
 export function budgetWarning(o: {
-  mode: 'run' | 'schedule'
-  volume: TaskVolume | null
+  volume: Volume | null
   usdPerPost: number
   budget: BudgetState
   intervalMinutes?: number | null
   now?: number
 }): string | null {
   const left = remainingUsd(o.budget)
-  if (left === null) return null
   const perRun = maxRunCostUsd(o.volume, o.usdPerPost)
-  if (perRun === null) return `No se puede estimar el costo: falta un máximo de publicaciones por grupo. Te quedan ${usd(left)}.`
-  if (perRun > left) return `Una corrida puede costar hasta ${usd(perRun)} y solo te quedan ${usd(left)} en este ciclo.`
-  if (o.mode === 'run' || !o.intervalMinutes || !o.budget.usage?.cycleEnd) return null
+  if (left === null || perRun === null || !o.intervalMinutes || !o.budget.usage?.cycleEnd) return null
   const runs = Math.ceil((Date.parse(o.budget.usage.cycleEnd) - (o.now ?? Date.now())) / (o.intervalMinutes * 60_000))
   if (!(runs > 0) || perRun * runs <= left) return null
   return `Hasta que se renueve el ciclo faltan ${runs} corridas, que pueden costar hasta ${usd(perRun * runs)}. Te quedan ${usd(left)}: alcanza para unas ${Math.floor(left / perRun)}.`
@@ -222,23 +226,18 @@ export interface TaskSchedule {
   nextRunAt: string | null
   /** También ejecuta otras Tasks o Actors. */
   shared: boolean
-  /** La acción trae su propia ventana y anula la de la Task. */
-  overridesWindow: boolean
-  /** Igual, pero con el máximo de publicaciones. */
-  overridesLimit: boolean
+  /** Acciones que ejecutan la Task, con su input propio si lo traen. */
+  actions: Array<{ input: Record<string, unknown> | null }>
 }
 
 export interface ApifyControl {
   listTaskSchedules(): Promise<TaskSchedule[]>
   setEnabled(enabled: boolean): Promise<{ changed: string[]; total: number }>
-  setInterval(hours: IntervalHours): Promise<{
-    previous: { cron: string; window: string | null }
-    current: { cron: string; window: string }
-  }>
-  taskVolume(): Promise<TaskVolume>
-  setResultsLimit(limit: number): Promise<{ previous: number | null; current: number }>
   monthlyUsage(): Promise<MonthlyUsage>
 }
+
+/** `apifyStatus` cuando no hubo respuesta: no se sabe si la operación se hizo. */
+export const NO_RESPONSE = 0
 
 export type ApifyCall = <T>(path: string, method?: 'GET' | 'PUT' | 'POST', body?: unknown) => Promise<T>
 
@@ -248,26 +247,39 @@ export function createApifyCall(token: string, opts: { fetchImpl?: FetchLike; ti
   // Presupuesto de tiempo de toda la operación, no de cada llamada.
   const signal = AbortSignal.timeout(opts.timeoutMs ?? 10_000)
   return async <T>(path: string, method: 'GET' | 'PUT' | 'POST' = 'GET', body?: unknown): Promise<T> => {
-    const res = await doFetch(`${API}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
-      cache: 'no-store',
-    })
-    if (!res.ok) throw new ControlError(`Apify respondió HTTP ${res.status} en ${method} ${path.split('?')[0]}`, 502, res.status)
+    const send = () =>
+      doFetch(`${API}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal,
+        cache: 'no-store',
+      })
+    // Un corte pasajero se reintenta solo en lecturas y PUT, que son idempotentes.
+    // Un POST repetido podría duplicar el recurso: quien lo llama busca antes.
+    let res: Response | null = null
+    for (let attempt = 0; ; attempt++) {
+      res = await send().catch(() => {
+        if (method === 'POST' || attempt >= 2 || signal.aborted)
+          throw new ControlError(`Sin respuesta de Apify en ${method} ${path.split('?')[0]}`, 502, NO_RESPONSE)
+        return null
+      })
+      const transient = res === null || res.status === 429 || res.status >= 500
+      if (!transient || method === 'POST' || attempt >= 2) break
+      await new Promise((done) => setTimeout(done, 200 * 2 ** attempt))
+    }
+    if (!res) throw new ControlError(`Sin respuesta de Apify en ${method} ${path.split('?')[0]}`, 502, NO_RESPONSE)
+    if (!res.ok) {
+      // Del error de Apify solo se cita su tipo (un identificador), nunca el texto.
+      const type = ((await res.json().catch(() => null)) as { error?: { type?: unknown } } | null)?.error?.type
+      const detail = typeof type === 'string' && /^[a-z0-9-]{1,60}$/.test(type) ? `, ${type}` : ''
+      throw new ControlError(`Apify respondió HTTP ${res.status}${detail} en ${method} ${path.split('?')[0]}`, 502, res.status)
+    }
     return (await res.json()) as T
   }
 }
 
-export function createApifyControl(
-  token: string,
-  taskId: string,
-  opts: { fetchImpl?: FetchLike; timeoutMs?: number } = {},
-): ApifyControl {
+export function createApifyControl(token: string, taskId: string, opts: { fetchImpl?: FetchLike; timeoutMs?: number } = {}): ApifyControl {
   const call = createApifyCall(token, opts)
 
   type RawSchedule = {
@@ -278,7 +290,7 @@ export function createApifyControl(
     cronExpression?: string
     timezone?: string
     nextRunAt?: string | null
-    actions?: Array<{ actorTaskId?: string; input?: unknown }>
+    actions?: Array<{ actorTaskId?: string; input?: Record<string, unknown> | null }>
   }
 
   async function listTaskSchedules(): Promise<TaskSchedule[]> {
@@ -287,9 +299,7 @@ export function createApifyControl(
     const found: TaskSchedule[] = []
     // Un detalle que falle aborta todo: omitirlo haría creer que se pausó todo.
     for (let i = 0; i < ids.length; i += 10) {
-      const details = await Promise.all(
-        ids.slice(i, i + 10).map((id) => call<{ data: RawSchedule }>(`/schedules/${encodeURIComponent(id)}`)),
-      )
+      const details = await Promise.all(ids.slice(i, i + 10).map((id) => call<{ data: RawSchedule }>(`/schedules/${encodeURIComponent(id)}`)))
       for (const { data: s } of details) {
         const own = (s.actions ?? []).filter((a) => a.actorTaskId === taskId)
         if (own.length === 0) continue
@@ -301,31 +311,17 @@ export function createApifyControl(
           timezone: s.timezone ?? null,
           nextRunAt: s.nextRunAt ?? null,
           shared: own.length !== (s.actions ?? []).length,
-          overridesWindow: own.some((a) => (JSON.stringify(a.input ?? null) ?? '').includes('onlyPostsNewerThan')),
-          overridesLimit: own.some((a) => (JSON.stringify(a.input ?? null) ?? '').includes('resultsLimit')),
+          actions: own.map((a) => ({ input: a.input && Object.keys(a.input).length > 0 ? a.input : null })),
         })
       }
     }
     return found
   }
 
-  const inputPath = `/actor-tasks/${encodeURIComponent(taskId)}/input`
-
-  async function taskVolume(): Promise<TaskVolume> {
-    const input = await call<{ resultsLimit?: unknown; startUrls?: unknown }>(inputPath)
-    const limit = Number(input.resultsLimit)
-    return {
-      resultsLimit: Number.isFinite(limit) && limit > 0 ? limit : null,
-      groups: Array.isArray(input.startUrls) ? input.startUrls.length : 0,
-    }
-  }
-
   function refuseShared(schedules: TaskSchedule[]) {
     const shared = schedules.filter((s) => s.shared)
     if (shared.length > 0) {
-      throw new ControlError(
-        `El Schedule "${shared[0].name}" también ejecuta otras Tasks. No se modificó nada; ajústalo en Apify.`,
-      )
+      throw new ControlError(`El Schedule "${shared[0].name}" también ejecuta otras Tasks. No se modificó nada; ajústalo en Apify.`)
     }
   }
 
@@ -350,56 +346,11 @@ export function createApifyControl(
         }
         changed.push(s.id)
       }
+      // Se confirma leyendo: un 200 no garantiza el estado que se necesita.
+      if (changed.length > 0 && (await listTaskSchedules()).some((s) => s.enabled !== enabled)) {
+        throw new ControlError(`Apify no confirmó que el Schedule quedara ${enabled ? 'encendido' : 'en pausa'}.`, 502)
+      }
       return { changed, total: all.length }
-    },
-
-    async setInterval(hours) {
-      const all = await listTaskSchedules()
-      if (all.length === 0) throw new ControlError('No hay ningún Schedule que ejecute esta Task en Apify.', 404)
-      if (all.length > 1) throw new ControlError(`Hay ${all.length} Schedules para esta Task. Deja solo uno en Apify.`)
-      refuseShared(all)
-      const [schedule] = all
-      if (schedule.overridesWindow) {
-        throw new ControlError('El Schedule define su propia ventana de extracción. Quítala en Apify para usar la de la Task.')
-      }
-
-      const input = await call<{ onlyPostsNewerThan?: unknown }>(inputPath)
-      const previousWindow = typeof input.onlyPostsNewerThan === 'string' ? input.onlyPostsNewerThan : null
-      const minute = Number(schedule.cron.match(/^(\d+) /)?.[1] ?? 0)
-      const cron = cronForInterval(hours, minute)
-      const minutes = windowMinutesForInterval(hours)
-      const window = `${minutes} minutes`
-
-      const setWindow = () => call(inputPath, 'PUT', { onlyPostsNewerThan: window })
-      const setCron = () => call(`/schedules/${encodeURIComponent(schedule.id)}`, 'PUT', { cronExpression: cron })
-      // El orden garantiza que, si falla el segundo paso, quede solape y nunca
-      // un hueco: al ampliar, primero la ventana; al reducir, primero el cron.
-      const previousMinutes = relativeWindowMinutes(previousWindow)
-      const widening = previousMinutes !== null && minutes > previousMinutes
-      const steps = widening ? [setWindow, setCron] : [setCron, setWindow]
-      await steps[0]()
-      try {
-        await steps[1]()
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : 'error'
-        throw new ControlError(
-          `Cambio incompleto: se aplicó ${widening ? 'la ventana' : 'la frecuencia'} pero no ${widening ? 'la frecuencia' : 'la ventana'} (${detail}). Repite la operación.`,
-          502,
-        )
-      }
-      return { previous: { cron: schedule.cron, window: previousWindow }, current: { cron, window } }
-    },
-
-    taskVolume,
-
-    async setResultsLimit(limit) {
-      const schedules = await listTaskSchedules()
-      if (schedules.some((s) => s.overridesLimit)) {
-        throw new ControlError('El Schedule define su propio máximo de publicaciones. Quítalo en Apify para usar el de la Task.')
-      }
-      const { resultsLimit: previous } = await taskVolume()
-      await call(inputPath, 'PUT', { resultsLimit: limit })
-      return { previous, current: limit }
     },
 
     async monthlyUsage() {
@@ -425,28 +376,64 @@ export function createApifyControl(
   }
 }
 
-/** Consulta el consumo solo si hay un tope que vigilar. */
-export async function checkBudget(limits: Limits, control: Pick<ApifyControl, 'monthlyUsage'>): Promise<BudgetState> {
-  if (limits.budgetUsd === null) return evaluateBudget(limits, null)
-  return evaluateBudget(limits, await control.monthlyUsage().catch(() => null))
+/**
+ * Control estricto de todo lo que gasta. Bloquea, sin posibilidad de confirmar,
+ * si se llegó al tope, si el consumo no se puede verificar o si el costo máximo
+ * no cabe entero en lo que queda, descontando lo comprometido en corridas que
+ * aún no aparecen en el consumo. En un horario, además, pide confirmación si las
+ * corridas del resto del ciclo podrían no caber.
+ */
+export async function assertBudget(o: {
+  limits: Limits
+  control: Pick<ApifyControl, 'monthlyUsage'>
+  volume: Volume
+  usdPerPost: number
+  /** Costo máximo de corridas lanzadas que siguen en curso. */
+  committedUsd: number
+  /** Solo para un horario. */
+  schedule?: { intervalMinutes: number | null; confirmed: boolean }
+}): Promise<{ leftUsd: number }> {
+  const budget = evaluateBudget(o.limits, await o.control.monthlyUsage().catch(() => null))
+  const blocked = launchBlockReason(o.limits, budget)
+  if (blocked) throw new ControlError(blocked, 409, undefined, 'launch_blocked')
+  const left = (remainingUsd(budget) ?? 0) - o.committedUsd
+  const max = maxRunCostUsd(o.volume, o.usdPerPost) ?? 0
+  if (max > left) {
+    const pending = o.committedUsd > 0 ? ` (descontando ${usd(o.committedUsd)} de corridas en curso)` : ''
+    throw new ControlError(
+      `Puede costar hasta ${usd(max)} y solo quedan ${usd(Math.max(0, left))}${pending}. No se lanzó nada.`,
+      409,
+      undefined,
+      'launch_blocked',
+    )
+  }
+  if (o.schedule && !o.schedule.confirmed) {
+    const warning = budgetWarning({ volume: o.volume, usdPerPost: o.usdPerPost, budget, intervalMinutes: o.schedule.intervalMinutes })
+    if (warning) throw new ControlError(warning, 409, undefined, 'budget_warning')
+  }
+  return { leftUsd: left }
 }
 
 /**
- * Corte automático (opcional): pausa el Schedule al llegar al tope. Se llama
- * tras cada webhook, así que puede excederse por la corrida en curso. Nunca
- * reactiva nada y nunca lanza: devuelve el aviso a registrar, o null.
+ * Corte automático (opcional). Se llama tras cada webhook: pausa al llegar al
+ * tope, si la SIGUIENTE corrida podría rebasarlo o si el consumo no se puede
+ * verificar. Nunca reactiva nada y nunca lanza: devuelve el aviso, o null.
  */
-export async function enforceBudget(limits: Limits, control: ApifyControl): Promise<string | null> {
+export async function enforceBudget(limits: Limits, control: ApifyControl, nextRunUsd: number | null): Promise<string | null> {
   if (!limits.autoPause) return null
-  const budget = await checkBudget(limits, control)
-  if (budget.status === 'desconocido' || budget.status === 'invalido') {
-    return `Corte por presupuesto sin verificar (${budget.status})`
-  }
-  if (budget.status !== 'excedido') return null
+  const budget = evaluateBudget(limits, await control.monthlyUsage().catch(() => null))
+  const unverified = budget.status === 'desconocido' || budget.status === 'invalido'
+  const left = remainingUsd(budget) ?? 0
+  if (!unverified && budget.status !== 'excedido' && (nextRunUsd === null || nextRunUsd <= left)) return null
+  const why = unverified
+    ? 'No se pudo verificar el consumo'
+    : budget.status === 'excedido'
+      ? 'Tope alcanzado'
+      : `La siguiente corrida (hasta ${usd(nextRunUsd ?? 0)}) no cabe en lo que queda (${usd(left)})`
   try {
     const { changed } = await control.setEnabled(false)
-    return changed.length > 0 ? `Tope de $${budget.budgetUsd} USD alcanzado: Schedule pausado` : null
+    return changed.length > 0 ? `${why}: Schedule pausado` : null
   } catch (err) {
-    return `Tope de $${budget.budgetUsd} USD alcanzado, pero NO se pudo pausar el Schedule: ${err instanceof Error ? err.message : 'error'}`
+    return `${why}, pero NO se pudo pausar el Schedule: ${err instanceof Error ? err.message : 'error'}`
   }
 }

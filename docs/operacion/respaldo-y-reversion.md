@@ -36,3 +36,23 @@ Este procedimiento **no es destructivo**: conserva la cola (`fb_scraped_posts`),
 - Úsalo **solo después** del paso 1 (respaldo) y del paso 3 (código revertido).
 - Está fuera de `supabase/migrations/` a propósito: la CLI de Supabase aplica automáticamente todo lo que hay en ese directorio.
 - Se probó en Postgres aislado: conserva `properties`/`demands` y el respaldo, y la migración se puede volver a aplicar limpia después.
+
+## 5. Centro de control (cuentas, configuración y grupos)
+
+**Antes de aplicar `20261228120000_apify_provisioning.sql`:** ejecutar `supabase/manual/backup_apify_sync.sql`. También copia las cuentas, la configuración y los grupos; nunca las credenciales, que quedan en Vault.
+
+**Copia de Apify.** Al inicializarse, la app guarda en `apify_extraction_config.initial_state` la Task, su input, el horario y los webhooks. No guarda secretos: de las cabeceras del webhook y de los campos ajenos al Actor solo anota que existían.
+
+**Volver a la configuración original de Apify:** panel → Administrar cuentas e historial → *Restaurar la configuración original de Apify*. Deja la Task y el horario como estaban, **en pausa**, y detiene la sincronización hasta que se active una cuenta o se cambie un grupo.
+
+**Reversión completa, en este orden:**
+
+1. Pausar la extracción en el panel.
+2. Restaurar la configuración original (botón anterior). Hay que hacerlo **antes** de revertir el código: la versión anterior no tiene ese botón.
+3. Vercel → *Instant Rollback* al despliegue anterior.
+4. Base de datos: no tocar nada. La migración es aditiva y el código anterior funciona con ella.
+
+Si la app no respondiera, los valores están en:
+```sql
+select initial_state -> 'input', initial_state -> 'schedule' from public.apify_extraction_config;
+```

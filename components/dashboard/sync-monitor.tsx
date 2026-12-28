@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Activity, ChevronDown, Loader2, RefreshCw, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { supabase } from '@/lib/supabase'
@@ -8,7 +8,8 @@ import { ApiError, apiFetchJson, describeFailure } from '@/lib/client-fetch'
 import type { SchemaReport } from '@/lib/apify-sync/schema-check'
 import { cn } from '@/lib/utils'
 import { gapWarningMs, isGapGroup } from '@/lib/sync-gap'
-import { ApifyAccounts } from '@/components/dashboard/apify-accounts'
+import { ApifyAccounts, type AccountsResponse } from '@/components/dashboard/apify-accounts'
+import { FbGroups, type GroupCheckpoint } from '@/components/dashboard/fb-groups'
 import { ExtractionControls, type ExtractionControlState } from '@/components/dashboard/extraction-controls'
 
 interface DiagLine {
@@ -69,6 +70,12 @@ async function runDiagnostics(): Promise<DiagLine[]> {
       detail: `${kind}: ${err instanceof ApiError ? err.message : describeFailure('network')}`,
     })
   }
+  try {
+    const { lines: apify } = await apiFetchJson<{ lines: DiagLine[] }>('/api/apify/accounts?verify=1', { timeoutMs: 45_000 })
+    lines.push(...apify)
+  } catch (err) {
+    lines.push({ label: 'Verificación de Apify', ok: false, detail: err instanceof ApiError ? err.message : 'no se pudo completar' })
+  }
   if (supabase) {
     const t1 = performance.now()
     const { error } = await supabase.from('properties').select('id', { count: 'exact' }).limit(0)
@@ -115,21 +122,7 @@ interface SyncRun {
   error_messages: string[]
 }
 
-interface Checkpoint {
-  group_key: string
-  group_url: string | null
-  group_title: string | null
-  last_success_at: string | null
-  newest_post_at: string | null
-  covered_until: string | null
-  needs_recovery: boolean
-  recovery_from: string | null
-  recovery_attempts: number
-  recovery_blocked: boolean
-  status: 'pending' | 'ok' | 'error'
-  consecutive_errors: number
-  last_error: string | null
-}
+type Checkpoint = GroupCheckpoint & { group_url: string | null; newest_post_at: string | null; recovery_attempts: number; status: string }
 
 interface SyncStatus {
   health: 'ok' | 'atencion' | 'critico' | 'sin_datos'
@@ -229,7 +222,9 @@ export function SyncMonitor() {
   const [loading, setLoading] = useState(false)
   const [diag, setDiag] = useState<DiagLine[] | null>(null)
   const [diagRunning, setDiagRunning] = useState(false)
-  const [accounts, setAccounts] = useState<Array<{ id: string; label: string }>>([])
+  const [accountsData, setAccountsData] = useState<AccountsResponse | null>(null)
+  const [accountsError, setAccountsError] = useState<string | null>(null)
+  const accounts = accountsData?.accounts ?? []
   const [runsAccount, setRunsAccount] = useState('')
 
   const load = useCallback(async () => {
@@ -248,6 +243,39 @@ export function SyncMonitor() {
   useEffect(() => {
     if (open) void load()
   }, [open, load])
+
+  const loadAccounts = useCallback(async () => {
+    try {
+      setAccountsData(await apiFetchJson<AccountsResponse>('/api/apify/accounts', { timeoutMs: 30_000 }))
+      setAccountsError(null)
+    } catch (err) {
+      setAccountsError(err instanceof ApiError ? err.message : 'No se pudieron cargar las cuentas')
+    }
+  }, [])
+
+  useEffect(() => {
+    if (open) void loadAccounts()
+  }, [open, loadAccounts])
+
+  const refresh = useCallback(async () => {
+    await Promise.all([load(), loadAccounts()])
+  }, [load, loadAccounts])
+
+  // Mantenimiento: retoma preparaciones a medias y lleva cambios pendientes a
+  // Apify. Una vez por apertura; no enciende ni cambia de cuenta.
+  const maintained = useRef(false)
+  useEffect(() => {
+    if (!accountsData?.writable || maintained.current || !accountsData.accounts.some((a) => a.needsAttention)) return
+    maintained.current = true
+    void apiFetchJson('/api/apify/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'maintain' }),
+      timeoutMs: 60_000,
+    })
+      .then(refresh)
+      .catch(() => undefined)
+  }, [accountsData, refresh])
 
   const now = Date.now()
   const gapThreshold = gapWarningMs(data?.runs ?? [], data?.schedule?.enabled ? data.schedule.intervalMinutes : null)
@@ -297,7 +325,7 @@ export function SyncMonitor() {
                 {diagRunning ? <Loader2 className="size-3.5 animate-spin" /> : null}
                 Diagnóstico de conexión
               </Button>
-              <Button variant="outline" size="sm" className="gap-1.5" onClick={load} disabled={loading}>
+              <Button variant="outline" size="sm" className="gap-1.5" onClick={refresh} disabled={loading}>
                 {loading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
                 Actualizar
               </Button>
@@ -331,13 +359,15 @@ export function SyncMonitor() {
                 ))}
               </div>
 
+              <ApifyAccounts data={accountsData} error={accountsError} onChanged={refresh} />
+
+              <FbGroups checkpoints={data.checkpoints} version={data} onChanged={refresh} />
+
               <ExtractionControls
                 schedule={data.schedule}
                 control={data.control}
-                onChanged={load}
+                onChanged={refresh}
               />
-
-              <ApifyAccounts onChanged={load} onAccounts={setAccounts} />
 
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat label="Última exitosa" value={formatDate(data.lastSuccessAt)} />
@@ -400,56 +430,11 @@ export function SyncMonitor() {
                   {gapGroups.length} grupo(s) con hueco o sin extracción exitosa reciente
                   {data.activeRecoveries > 0 ? ` · ${data.activeRecoveries} recuperación(es) en curso` : ''}. Si la
                   recuperación automática está desactivada, puedes lanzar una extracción con &quot;Desde&quot;: trae como
-                  máximo {data.control.volume?.resultsLimit ?? 9} publicaciones por grupo, las más recientes
+                  máximo {data.control.defaultLimit ?? 9} publicaciones por grupo, las más recientes
                   {data.control.maxRunCostUsd !== null ? `, y cuesta hasta $${data.control.maxRunCostUsd.toFixed(2)}` : ''}. Con un
                   límite bajo este aviso es normal.
                 </p>
               )}
-
-              <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Grupos</h3>
-                {data.checkpoints.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">Aún no hay corridas registradas.</p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead className="text-left text-muted-foreground">
-                        <tr>
-                          <th className="py-1 pr-3 font-medium">Grupo</th>
-                          <th className="py-1 pr-3 font-medium">Último éxito</th>
-                          <th className="py-1 pr-3 font-medium" title="Checkpoint efectivo: todo lo publicado hasta aquí ya se extrajo">
-                            Cubierto hasta
-                          </th>
-                          <th className="py-1 pr-3 font-medium">Recuperación</th>
-                          <th className="py-1 font-medium">Errores seguidos</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.checkpoints.map((c) => (
-                          <tr key={c.group_key} className="border-t border-border">
-                            <td className="py-1.5 pr-3">{c.group_title || c.group_key}</td>
-                            <td className="py-1.5 pr-3">{formatDate(c.last_success_at)}</td>
-                            <td className="py-1.5 pr-3">{formatDate(c.covered_until)}</td>
-                            <td className={cn('py-1.5 pr-3', c.recovery_blocked && 'font-semibold text-destructive')}>
-                              {c.recovery_blocked
-                                ? 'Bloqueada (manual)'
-                                : c.needs_recovery
-                                  ? `Pendiente desde ${formatDate(c.recovery_from)}${c.recovery_attempts ? ` · ${c.recovery_attempts} intento(s)` : ''}`
-                                  : '—'}
-                            </td>
-                            <td
-                              className={cn('py-1.5', c.consecutive_errors > 0 && 'font-semibold text-destructive')}
-                              title={c.last_error ?? undefined}
-                            >
-                              {c.consecutive_errors}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
 
               <div>
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -495,7 +480,7 @@ export function SyncMonitor() {
                             {formatDate(r.started_at)}
                           </td>
                           <td className="py-1.5 pr-3">
-                            {r.account_id ? (accounts.find((a) => a.id === r.account_id)?.label ?? 'Eliminada') : '—'}
+                            {r.account_id ? (accounts.find((a) => a.id === r.account_id)?.label ?? (accountsData ? 'Eliminada' : '…')) : '—'}
                           </td>
                           <td className="py-1.5 pr-3 tabular-nums">{r.cost_usd == null ? '—' : `$${Number(r.cost_usd).toFixed(3)}`}</td>
                           <td className="py-1.5 pr-3">{KIND_LABEL[r.run_kind] ?? r.run_kind}</td>

@@ -1,60 +1,85 @@
-# Cuentas de Apify, pausa y control de consumo
+# Centro de control de la extracción
 
-Todo se administra en **Panel → Revisar importados → Supervisión de extracciones**. No hace falta tocar Vercel para cambiar de cuenta.
+Renta Segura guarda en Supabase qué se extrae; Apify solo lo ejecuta. Todo se administra en **Panel → Revisar importados → Supervisión de extracciones**. No hace falta entrar a Apify ni a Vercel.
 
 ## Puesta en marcha
 
-1. Aplicar `supabase/migrations/20261227120000_apify_accounts.sql` en Supabase. Es idempotente y usa Vault, que ya viene activo.
-2. Desplegar. Si se despliega antes, el sistema sigue funcionando con las variables de Vercel y el panel avisa que falta la migración.
+1. Aplicar en Supabase, en orden, `20261227120000_apify_accounts.sql` y `20261228120000_apify_provisioning.sql`. Son idempotentes y aditivas: el código anterior sigue funcionando con ellas aplicadas.
+2. Desplegar.
+3. Abrir el panel. La primera vez toma la configuración de la Task en uso, la valida contra el esquema del Actor y guarda un respaldo en `apify_extraction_config.initial_state`. Después lleva a esa Task los enlaces en su forma corta y el tope de costo por corrida.
 
-La cuenta de siempre aparece como "Cuenta principal", activa, con las credenciales y límites que ya tenía en Vercel.
+Si se despliega sin la segunda migración, la extracción sigue con las variables de Vercel y el panel avisa qué falta.
 
-## Cuentas
+## Conectar una cuenta
 
-> Los términos de Apify (4.3) no permiten crear ni usar varias cuentas personales sin su autorización. Al registrar una cuenta adicional hay que confirmar que se tiene; quedan guardados el correo, la fecha y la referencia. El sistema no puede verificarla: responde quien confirma.
+> Los términos de Apify (4.3) no permiten crear ni usar varias cuentas personales sin su autorización. Hay que confirmar que se tiene; quedan el correo y la fecha. El sistema no puede verificarla: responde quien confirma.
 
-| Acción | Qué hace |
+Se pega el token, se confirma la autorización y se pulsa **Conectar y activar**. El sistema:
+
+1. obtiene la identidad y el nombre, y cifra el token en Vault;
+2. comprueba que el Actor esté disponible, use permisos limitados y acepte la configuración (esquema publicado y validador de Apify);
+3. crea la Task, el webhook y el horario **en pausa**, y los verifica leyéndolos;
+4. revisa el presupuesto;
+5. pausa la cuenta anterior, confirma en Apify que quedó en pausa, cambia y enciende.
+
+| Situación | Qué pasa |
 |---|---|
-| Agregar | Valida el token, lo cifra y crea en esa cuenta la Task (copia de la activa), el webhook y el Schedule **en pausa**. No gasta nada |
-| Usar esta cuenta | Comprueba la nueva, pausa la anterior y cambia. **No** enciende la nueva |
-| Comprobar conexión | Revisa token, Task, webhook y Schedule |
-| Preparar | Vuelve a crear lo que falte |
-| Editar | Nombre, tope, corte automático y token (solo de la misma cuenta de Apify) |
-| Eliminar | Pausa su Schedule y borra sus credenciales. Conserva el historial. No aplica a la original ni a la activa |
+| Se interrumpe a la mitad | Al abrir el panel se retoma la preparación (hasta 5 intentos), sin duplicar. Activar siempre lo decide el operador |
+| Se pega otra vez el mismo token | Continúa la misma cuenta |
+| Falla antes del cambio | La cuenta activa sigue igual |
+| No se puede confirmar el estado de la anterior | **No se cambia.** Si su token venció, se guarda uno vigente en Editar |
+| Falla el encendido | Ninguna cuenta queda gastando; se reintenta |
 
-- Hay **una sola cuenta activa** y el cambio es siempre manual. No hay cambio automático por crédito agotado ni por error.
-- Si no se puede pausar la cuenta anterior, no se cambia: habría dos gastando a la vez.
-- Una corrida que termina después del cambio sí se guarda: cada cuenta tiene su webhook y su secreto.
-- Si una cuenta inactiva lanza una corrida programada, se guarda lo extraído y se pausa su Schedule.
-- La original puede dejar de depender de Vercel: en Editar, guarda su token.
+El token debe poder crear Tasks, Schedules y webhooks: el personal por defecto puede.
+
+## Grupos de Facebook
+
+Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma clave de los checkpoints y de la cola.
+
+- **Agregar:** pegar el enlace. Se muestra el costo antes de guardar. Los enlaces cortos `/share/…` no sirven: hay que abrirlos y copiar la dirección.
+- **Pausar, reactivar, eliminar, nombre y máximo:** se llevan solos a la cuenta activa. Las demás los reciben al activarse.
+- **Eliminar** conserva publicaciones, historial y deduplicación.
+- **Reactivar** tras más de un día empieza de cero: no intenta recuperar (ni pagar) el hueco.
+- **Máximo propio:** el Actor usa un solo máximo por corrida, así que cada máximo distinto es otra corrida del mismo horario. Se admiten dos a la vez, por la memoria de las cuentas gratuitas.
+- **Sin grupos activos** la extracción se pausa.
+- Si Apify no responde, el cambio queda guardado y se reintenta al abrir el panel.
+- El detalle por corrida de cada grupo empieza con la primera extracción posterior a esta versión.
 
 ## Presupuesto
 
-| Necesidad | Dónde |
+| Control | Cuándo actúa |
 |---|---|
-| Tope y corte automático por cuenta | Panel → Editar |
-| Frecuencia y publicaciones por grupo de la cuenta activa | Panel |
-| Frenar todos los lanzamientos de la app | `APIFY_LAUNCHES_DISABLED=1` en Vercel. **No** detiene el Schedule |
+| Bloqueo, sin poder confirmar | Tope alcanzado; consumo que no se puede verificar; o costo máximo que no cabe entero en lo que queda |
+| Advertencia, se puede confirmar | Las corridas que faltan del ciclo pueden no caber, o un cambio de grupos, frecuencia o máximo rebasa el tope mensual |
+| Recuperación automática | Nunca con la extracción en pausa. Se comprueba otra vez con el bloqueo tomado: si otra corrida cerró el hueco o el grupo se pausó, no se paga |
+| Tope por corrida | Lo aplica Apify (`maxTotalChargeUsd`), también a las programadas |
+| Corte automático | Tras cada corrida, si se llegó al tope, la siguiente ya no cabe o no se puede verificar el consumo |
 
-- **Bloqueo:** al llegar al tope no se puede lanzar ni reactivar.
-- **Advertencia:** si una corrida, o las que faltan hasta la renovación, pueden superar lo disponible, se pide confirmación. Se calcula con el costo máximo: grupos × publicaciones por grupo × costo por publicación medido.
-- "Saldo disponible" es lo que queda hasta el menor entre tu tope y el límite de consumo que informa Apify.
-- El corte se evalúa al terminar cada corrida: el consumo puede pasar del tope por la corrida en curso. Conviene un tope menor al crédito (4 con un crédito de 5).
-- El corte nunca reactiva. Al renovarse el ciclo hay que reactivar en el panel.
-- "Desde" respeta el máximo por grupo de la Task: trae las más recientes desde esa fecha, no todas.
+"Lo que queda" es el menor entre tu tope y el límite de Apify, menos lo consumido y menos el costo autorizado a corridas que siguen en curso.
+
+- Si una corrida se detiene por su tope, sus grupos no se dan por cubiertos.
+- Un lanzamiento sin respuesta nunca se repite: se busca entre las corridas nuevas y, si no aparece, se espera al webhook.
+- El corte nunca reactiva: al renovarse el ciclo hay que activar en el panel.
+- `APIFY_LAUNCHES_DISABLED=1` en Vercel frena los lanzamientos de la app, no el horario.
 - "Procesar pendientes" no gasta crédito de Apify.
-- Las vistas previas no pueden modificar cuentas.
 
-## Historial
+## Verificación
 
-Cada corrida guarda su cuenta y su costo facturado. Apify solo conserva las corridas recientes, así que las antiguas pueden aparecer "sin dato". Todo lo anterior a la migración se asignó a la cuenta original.
+**Diagnóstico de conexión** compara el proyecto con lo que hay de verdad en Apify (token, Actor, esquema, Task, webhook, horario y presupuesto). No escribe ni lanza nada, y funciona antes de inicializar.
+
+## Concurrencia
+
+Cambios de cuenta, grupos, extracciones manuales y recuperaciones usan un mismo bloqueo (`apify-account-ops`, en `apify_sync_locks`, 90 s). El cambio de cuenta exige además, en la base, tener ese bloqueo y que la activa siga siendo la comprobada.
 
 ## Seguridad
 
-- El token y el secreto del webhook se guardan en Supabase Vault. La tabla `apify_accounts` solo tiene referencias.
-- Solo `service_role` puede leerla. La API del panel exige sesión de operador y nunca devuelve credenciales.
-- El secreto del webhook lo genera el servidor y viaja en una cabecera, no en la URL.
+- Token y secreto del webhook en Vault. Cada cuenta tiene su propio secreto; no se copia nada entre cuentas.
+- La configuración solo admite campos del esquema público del Actor.
+- Solo `service_role` accede a las tablas. La API exige sesión de operador y nunca devuelve credenciales.
+- Las vistas previas no modifican nada.
 
 ## Volver atrás
 
-En el panel, "Usar esta cuenta" sobre la principal. Para revertir el código basta con desplegar la versión anterior: las columnas y la tabla nuevas quedan sin uso. Si guardaste el token de la principal en el panel, comprueba antes que `APIFY_TOKEN` en Vercel siga vigente.
+- **De cuenta:** elegir la principal y pulsar "Conectar y activar" (o "Cambiar sin reactivar").
+- **De código:** desplegar la versión anterior; las tablas y columnas nuevas quedan sin uso. La Task conserva los grupos y el horario del último cambio.
+- **De configuración:** los valores originales están en `apify_extraction_config.initial_state`.

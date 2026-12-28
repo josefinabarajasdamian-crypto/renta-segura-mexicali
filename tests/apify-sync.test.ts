@@ -1040,3 +1040,48 @@ test('RS005. El actor aplica resultsLimit POR GRUPO (verificado): ese es el valo
   assert.equal(parseResultsLimitScope('otra-cosa'), 'per_url')
   assert.equal(parseResultsLimitScope('total'), 'total')
 })
+
+test('historial por grupo: cada corrida anota lo extraído y lo nuevo, sin perder la deduplicación global', async () => {
+  const { store, apify, sync } = setup()
+  apify.addRun('r1', [post('101'), post('102'), post('201', { group: 'casasmxl' })], { input: { resultsLimit: 9 } })
+  assert.deepEqual((await sync('r1')).group_stats, [
+    { group_key: 'g:rentasmxl', extracted: 2, new: 2, updated: 0, truncated: false },
+    { group_key: 'g:casasmxl', extracted: 1, new: 1, updated: 0, truncated: false },
+  ])
+  // Las mismas publicaciones desde otra cuenta u otra corrida no cuentan como nuevas.
+  apify.addRun('r2', [post('101'), post('103')], { input: { resultsLimit: 9 } })
+  assert.deepEqual((await sync('r2')).group_stats[0], { group_key: 'g:rentasmxl', extracted: 2, new: 1, updated: 0, truncated: false })
+  assert.equal(store.posts.size, 4)
+})
+
+test('una corrida detenida por su tope de costo no da nada por cubierto aunque diga SUCCEEDED', async () => {
+  const { store, apify, sync } = setup()
+  apify.addRun('r1', [post('101')], { input: { resultsLimit: 9 } })
+  Object.assign(apify.runs.get('r1') as object, { chargeLimitReached: true })
+  const res = await sync('r1')
+  assert.deepEqual([res.checkpoint_advanced, res.truncated_groups, store.checkpoints.get('g:rentasmxl')?.needs_recovery], [false, 2, true])
+  assert.equal(store.posts.size, 1, 'lo pagado sí se guarda')
+})
+
+test('recuperación: si no se sabe si arrancó, no se repite ni se marca fallida', async () => {
+  const { store, apify, sync } = setup({ recovery: { ...DEFAULT_RECOVERY_CONFIG, enabled: true } })
+  apify.addRun('r1', [post('101', { minutesAgo: 200 })], { startedAt: iso(190 * MIN) })
+  await sync('r1')
+  let calls = 0
+  apify.launchRun = async () => (calls++, { unknown: true }) as never
+  apify.addRun('r2', [post('102')], { startedAt: iso(2 * MIN) })
+  const res = await sync('r2')
+  assert.deepEqual([calls, res.recovery_launched, store.requests.map((r) => r.status)], [2, 2, ['launching', 'launching']])
+  apify.addRun('r3', [post('103')], { startedAt: iso(1 * MIN) })
+  await sync('r3')
+  assert.equal(calls, 2, 'la solicitud pendiente cuenta como activa')
+  // Un fallo de red al lanzar tampoco se reintenta.
+  const w = setup({ recovery: { ...DEFAULT_RECOVERY_CONFIG, enabled: true } })
+  w.apify.addRun('r1', [post('101', { minutesAgo: 200 })], { startedAt: iso(190 * MIN) })
+  await w.sync('r1')
+  let tries = 0
+  w.apify.launchRun = async () => { tries++; throw new Error('corte') }
+  w.apify.addRun('r2', [post('102')], { startedAt: iso(2 * MIN) })
+  await w.sync('r2')
+  assert.equal(tries, 2, 'una vez por grupo')
+})

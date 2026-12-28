@@ -2,10 +2,12 @@ import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { fetchTaskRunUsage, loadUsdPerPost, resolveApifyTaskId, saveRunCosts, type TaskRunUsage } from '@/lib/apify-sync/adapters'
-import { createAccountStore, limitsFromEnv, loadAccount, type ApifyAccount } from '@/lib/apify-sync/accounts'
+import { limitsFromEnv, loadAccount, type ApifyAccount } from '@/lib/apify-sync/accounts'
 import { classifyPostgrestError, SYNC_MIGRATION } from '@/lib/apify-sync/schema-check'
 import { summarizeApifyUsage } from '@/lib/apify-sync/cost'
 import { budgetWarning, createApifyControl, evaluateBudget, intervalMinutesFromCron, launchBlockReason, maxRunCostUsd, remainingUsd } from '@/lib/apify-sync/control'
+import { activeGroups, projectVolume } from '@/lib/apify-sync/project'
+import { createControlCenter, isPreview } from '@/lib/apify-sync/server'
 import { gapWarningMs } from '@/lib/sync-gap'
 
 // Supervisión de la extracción incremental (solo operador). Nunca devuelve
@@ -39,14 +41,13 @@ interface RunRow {
 // null = Apify no respondió.
 async function readApifyControl(account: ApifyAccount) {
   const { limits } = account
-  if (!account.ready) return { schedule: null, volume: null, budget: evaluateBudget(limits, null) }
+  if (!account.ready) return { schedule: null, budget: evaluateBudget(limits, null) }
   try {
     const taskId = await resolveApifyTaskId(account.token, account.taskId)
     const control = createApifyControl(account.token, taskId, { timeoutMs: 8_000 })
-    const [schedules, usage, volume] = await Promise.all([
+    const [schedules, usage] = await Promise.all([
       control.listTaskSchedules().catch(() => null),
       control.monthlyUsage().catch(() => null),
-      control.taskVolume().catch(() => null),
     ])
     const active = schedules?.filter((s) => s.enabled) ?? []
     const shown = active[0] ?? schedules?.[0] ?? null
@@ -58,11 +59,10 @@ async function readApifyControl(account: ApifyAccount) {
         cron: shown?.cron ?? null,
         intervalMinutes: active.length > 1 ? null : intervalMinutesFromCron(shown?.cron),
       },
-      volume,
       budget: evaluateBudget(limits, usage),
     }
   } catch {
-    return { schedule: null, volume: null, budget: evaluateBudget(limits, null) }
+    return { schedule: null, budget: evaluateBudget(limits, null) }
   }
 }
 
@@ -90,7 +90,8 @@ export async function GET(req: Request) {
     id: null, label: 'no disponible', isOriginal: false, isActive: true, token: '', taskId: '', webhookSecret: '',
     limits: limitsFromEnv(process.env), problems: ['no se pudo leer la cuenta activa'], ready: false,
   }
-  const account = (await loadAccount(createAccountStore(admin), 'active').catch(() => null)) ?? NOT_READY
+  const center = createControlCenter(admin, new URL(req.url).origin)
+  const account = (await loadAccount(center.store, 'active').catch(() => null)) ?? NOT_READY
   // Con la migración de cuentas aplicada, cada corrida trae su cuenta y su costo.
   const byAccount = account.id !== null
   const requested = new URL(req.url).searchParams.get('account')
@@ -98,7 +99,7 @@ export async function GET(req: Request) {
   // `string` a propósito: con el literal, postgrest-js infiere tipos demasiado profundos.
   const runColumns: string = `${byAccount ? 'account_id, cost_usd, ' : ''}id, apify_run_id, run_kind, apify_status, status, started_at, finished_at, duration_ms, webhook_deliveries, groups_processed, posts_extracted, posts_new, posts_duplicate, posts_updated, posts_discarded, posts_saved, posts_failed, posts_claimed, posts_processed, posts_deferred, processing_ms, gemini_requests, truncated_groups, recovery_launched, backlog_pending, checkpoint_advanced, processing_skipped_reason, alerts, error_messages`
   const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
-  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule, volume, budget }, apifyUsageRuns, ...queueCounts] = await Promise.all([
+  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule, budget }, project, apifyUsageRuns, ...queueCounts] = await Promise.all([
     admin
       .from('apify_sync_runs')
       .select(runColumns)
@@ -131,6 +132,8 @@ export async function GET(req: Request) {
       .is('completed_at', null)
       .limit(0),
     readApifyControl(account),
+    // Los grupos y el volumen salen del proyecto, no de la cuenta.
+    (isPreview() ? center.store.project() : center.accounts.project()).catch(() => null),
     readApifyUsage(account),
     ...QUEUE_STATUSES.map((status) =>
       admin.from('fb_scraped_posts').select('id', { count: 'exact' }).eq('status', status).limit(0),
@@ -171,7 +174,10 @@ export async function GET(req: Request) {
   const processingSec = sum(last24, 'processing_ms') / 1000
   const geminiReq24 = sum(last24, 'gemini_requests')
   const oldestPendingAt = (oldestPending.data?.first_seen_at as string | undefined) ?? null
-  const cps = (checkpoints.data ?? []) as Array<{ needs_recovery: boolean; recovery_blocked: boolean; consecutive_errors: number }>
+  // Un grupo en pausa o eliminado no debe dar avisos.
+  const wanted = project && new Set(activeGroups(project).map((g) => g.group_key))
+  const volume = project && projectVolume(project)
+  const cps = ((checkpoints.data ?? []) as Array<{ group_key: string }>).filter((c) => !wanted || wanted.has(c.group_key)) as Array<{ group_key: string; needs_recovery: boolean; recovery_blocked: boolean; consecutive_errors: number }>
 
   // Estado general
   const backlogThreshold = Number(process.env.APIFY_BACKLOG_ALERT) || 100
@@ -218,7 +224,7 @@ export async function GET(req: Request) {
   const usdPerPost = await loadUsdPerPost(admin)
   const budgetWarningText = launchBlockReason(account.limits, budget)
     ? null
-    : budgetWarning({ mode: 'schedule', volume, usdPerPost, budget, intervalMinutes: schedule?.intervalMinutes })
+    : budgetWarning({ volume, usdPerPost, budget, intervalMinutes: schedule?.intervalMinutes })
   if (budgetWarningText && schedule?.enabled) escalate('atencion', 'Las corridas programadas pueden superar el presupuesto')
 
   return NextResponse.json({
@@ -232,7 +238,9 @@ export async function GET(req: Request) {
       accountId: account.id,
       accountReady: account.ready,
       budget,
-      volume, // null = no se pudo leer la Task
+      volume,
+      defaultLimit: project?.config.input.resultsLimit ?? null,
+      defaultGroups: project ? activeGroups(project).filter((g) => g.results_limit === null).length : 0,
       usdPerPost,
       maxRunCostUsd: maxRunCostUsd(volume, usdPerPost),
       remainingUsd: remainingUsd(budget),
@@ -267,6 +275,6 @@ export async function GET(req: Request) {
     activeRecoveries: activeRecoveries.count ?? 0,
     queue,
     runs: shownRuns,
-    checkpoints: checkpoints.data ?? [],
+    checkpoints: cps,
   })
 }

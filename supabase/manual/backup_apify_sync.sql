@@ -18,7 +18,9 @@ declare
 begin
   foreach t in array array[
     'properties', 'demands', 'import_requests',
-    'fb_scraped_posts', 'fb_group_checkpoints', 'apify_sync_runs'
+    'fb_scraped_posts', 'fb_group_checkpoints', 'apify_sync_runs',
+    -- Centro de control. apify_accounts solo tiene referencias: las credenciales quedan en Vault.
+    'apify_accounts', 'apify_extraction_config', 'fb_groups', 'extraction_plans'
   ] loop
     if to_regclass('public.' || t) is not null then
       execute format('create table apify_backup.%I as table public.%I', t || '_' || suffix, t);
