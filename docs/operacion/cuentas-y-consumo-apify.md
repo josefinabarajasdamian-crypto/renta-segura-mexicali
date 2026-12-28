@@ -51,7 +51,7 @@ Pertenecen al proyecto (`fb_groups`), no a una cuenta. `group_key` es la misma c
 |---|---|
 | Bloqueo, sin poder confirmar | Tope alcanzado; consumo que no se puede verificar; o costo máximo que no cabe entero en lo que queda |
 | Advertencia, se puede confirmar | Las corridas que faltan del ciclo pueden no caber, o un cambio de grupos, frecuencia o máximo rebasa el tope mensual |
-| Recuperación automática | Se comprueba otra vez con el bloqueo tomado: si otra corrida cerró el hueco o el grupo se pausó, no se paga |
+| Recuperación automática | Nunca con la extracción en pausa. Se comprueba otra vez con el bloqueo tomado: si otra corrida cerró el hueco o el grupo se pausó, no se paga |
 | Tope por corrida | Lo aplica Apify (`maxTotalChargeUsd`), también a las programadas |
 | Corte automático | Tras cada corrida, si se llegó al tope, la siguiente ya no cabe o no se puede verificar el consumo |
 
