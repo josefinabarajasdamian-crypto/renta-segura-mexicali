@@ -15,17 +15,32 @@ La cuenta de siempre aparece como "Cuenta principal", activa, con las credencial
 
 | Acción | Qué hace |
 |---|---|
-| Agregar cuenta | Pide nombre, token y autorización. Valida el token, lo cifra, lee su consumo y crea en esa cuenta la Task (copia de la activa), el webhook y el Schedule **en pausa**. No gasta nada |
-| **Activar cuenta y continuar** | Con la cuenta elegida en el selector: la comprueba, crea lo que le falte, revisa el presupuesto, pausa la anterior, cambia y **enciende** la extracción. También reactiva la cuenta activa si está en pausa |
+| Agregar cuenta | Pide nombre, token y autorización. "Conectar y activar" valida el token, lo cifra, prepara Apify y activa la extracción |
+| **Conectar y activar** | Con la cuenta elegida en el selector: la comprueba, crea lo que le falte, revisa el presupuesto, pausa la anterior, cambia y **enciende** la extracción. También reactiva la cuenta activa si está en pausa |
 | Cambiar sin reactivar | Pausa la anterior y cambia, sin encender la nueva |
 | Comprobar conexión | Revisa token, Task, webhook y Schedule |
-| Preparar | Vuelve a crear lo que falte |
+| Preparar | Crea lo que falte, sin activar |
 | Editar | Nombre, tope, corte automático y token (solo de la misma cuenta de Apify) |
 | Eliminar | Pausa su Schedule y borra sus credenciales. Conserva el historial. No aplica a la original ni a la activa |
 
+### Cuentas nuevas y vacías
+
+No hay que crear nada en Apify. Al conectar se copia la configuración del proyecto (de la cuenta activa; si no responde, de la original o de otra ya conectada):
+
+| Pieza | Qué se crea |
+|---|---|
+| Task | Mismo Actor, grupos, máximo por grupo y ventana. Sin máximo definido se usa 9: nunca queda sin límite |
+| Webhook | Hacia producción, con secreto propio de la cuenta |
+| Schedule | Misma frecuencia y zona horaria. Nace en pausa y se enciende solo si el presupuesto lo permite |
+| Presupuesto | El predeterminado, con corte automático |
+
+- En una cuenta que ya tenga algo, solo se completa lo que falta; no se pisa lo configurado. Si se borra la Task en Apify, se recrea al activar.
+- El Actor (`apify/facebook-groups-scraper`) es público y de permisos limitados (revisado el 28/12/2026). Si su autor lo pasara a permisos completos, Apify exigiría aprobarlo una vez en su consola: no se puede hacer por API.
+- El token debe poder crear Tasks, Schedules y webhooks. El token personal por defecto puede; uno restringido, no.
+
 - Hay **una sola cuenta activa** y el cambio es siempre manual. No hay cambio automático por crédito agotado ni por error.
 - Selector y "Agregar cuenta" están arriba; el resto, en "Administrar cuentas e historial".
-- "Activar cuenta y continuar" enciende el Schedule: la corrida sale a su hora programada, no al instante. Si el último paso falla, ninguna cuenta queda gastando.
+- "Conectar y activar" enciende el Schedule: la corrida sale a su hora programada, no al instante. Si el último paso falla, ninguna cuenta queda gastando.
 - Si no se puede pausar la cuenta anterior, no se cambia: habría dos gastando a la vez.
 - Una corrida que termina después del cambio sí se guarda: cada cuenta tiene su webhook y su secreto.
 - Si una cuenta inactiva lanza una corrida programada, se guarda lo extraído y se pausa su Schedule.
@@ -61,4 +76,4 @@ Cada corrida guarda su cuenta y su costo facturado. Apify solo conserva las corr
 
 ## Volver atrás
 
-En el panel, elige la principal en el selector y pulsa "Activar cuenta y continuar" (o "Cambiar sin reactivar"). Para revertir el código basta con desplegar la versión anterior: las columnas y la tabla nuevas quedan sin uso. Si guardaste el token de la principal en el panel, comprueba antes que `APIFY_TOKEN` en Vercel siga vigente.
+En el panel, elige la principal en el selector y pulsa "Conectar y activar" (o "Cambiar sin reactivar"). Para revertir el código basta con desplegar la versión anterior: las columnas y la tabla nuevas quedan sin uso. Si guardaste el token de la principal en el panel, comprueba antes que `APIFY_TOKEN` en Vercel siga vigente.

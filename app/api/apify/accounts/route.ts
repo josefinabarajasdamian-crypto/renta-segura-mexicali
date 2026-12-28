@@ -65,11 +65,11 @@ export async function POST(req: Request) {
     let result: { message: string; ok?: boolean; id?: string; nextRunAt?: string | null }
     switch (action) {
       case 'create': {
-        const { id: created, problems } = await s.accounts.create(body, auth.email)
+        const { id: created, problems, created: parts } = await s.accounts.create(body, auth.email)
         result =
           problems.length === 0
-            ? { id: created, message: 'Cuenta registrada y lista. Aún no gasta nada: pulsa "Activar cuenta y continuar" para usarla.' }
-            : { id: created, ok: false, message: `La cuenta se guardó, pero falta completar su preparación: ${problems.join(' ')} Al activarla se vuelve a intentar.` }
+            ? { id: created, message: parts.length > 0 ? `Cuenta conectada. Se preparó: ${parts.join(', ')}.` : 'Cuenta conectada: ya tenía todo lo necesario.' }
+            : { id: created, ok: false, message: `La cuenta se guardó, pero falta completar su preparación: ${problems.join(' ')}` }
         break
       }
       case 'update':

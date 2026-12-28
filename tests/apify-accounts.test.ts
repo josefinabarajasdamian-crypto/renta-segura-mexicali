@@ -8,6 +8,7 @@ import { createAccountService, toControlError } from '../lib/apify-sync/account-
 const ENV = { APIFY_TOKEN: 'tok_original_000000000000', APIFY_TASK_ID: 'taskO', APIFY_WEBHOOK_SECRET: 'secO', APIFY_MONTHLY_BUDGET_USD: '4', APIFY_BUDGET_AUTOPAUSE: '1' }
 const TOKEN_B = 'tok_negocio_0000000000000'
 const O = 'id-original'
+const ACTORS = ['actor1']
 
 interface World {
   user: string
@@ -41,6 +42,7 @@ function setup(o: { fail?: (user: string, method: string, path: string) => numbe
     const body = init.body ? JSON.parse(String(init.body)) : undefined
     if (method !== 'GET') log.push(`${w.user} ${method} ${path}${body?.isEnabled === undefined ? '' : ` enabled=${body.isEnabled}`}`)
     const data = (d: unknown) => Response.json({ data: d })
+    if (path.startsWith('/acts/')) return ACTORS.includes(path.slice(6)) ? data({ id: path.slice(6), isPublic: true }) : new Response('{}', { status: 404 })
     if (path === '/users/me') return data({ id: w.user, username: w.user })
     if (path === '/users/me/limits')
       return data({ monthlyUsageCycle: { startAt: '2026-12-28T00:00:00Z', endAt: '2027-01-27T00:00:00Z' }, limits: { maxMonthlyUsageUsd: 5 }, current: { monthlyUsageUsd: w.used } })
@@ -48,6 +50,13 @@ function setup(o: { fail?: (user: string, method: string, path: string) => numbe
       const items = list as Array<Record<string, any>>
       if (path === `/${name}` && method === 'GET') return data({ items })
       if (path === `/${name}` && method === 'POST') {
+        // Reglas documentadas de Apify: campos obligatorios, Actor accesible y nombre único.
+        const bad = (status: number, type: string) => Response.json({ error: { type, message: 'texto de Apify' } }, { status })
+        const action = body.actions?.[0]
+        if (name === 'actor-tasks' && !ACTORS.includes(body.actId)) return bad(404, 'record-not-found')
+        if (name === 'webhooks' && !(body.eventTypes?.length && body.requestUrl && w.tasks.some((t) => t.id === body.condition?.actorTaskId))) return bad(400, 'invalid-input')
+        if (name === 'schedules' && !(body.name && body.cronExpression && action?.type === 'RUN_ACTOR_TASK' && w.tasks.some((t) => t.id === action.actorTaskId))) return bad(400, 'invalid-input')
+        if (body.name && items.some((x) => x.name === body.name)) return bad(409, 'actor-name-not-unique')
         const item = { id: `${name}-${w.user}`, ...body }
         items.push(item)
         return data(item)
@@ -129,7 +138,7 @@ test('registrar: si la preparación falla, la cuenta queda guardada y se puede r
   assert.equal(w.get(id).last_check_ok, false)
   await assert.rejects(w.service.activate(id), /No se cambió de cuenta/)
   broken = false
-  assert.deepEqual(await w.service.prepare(id), { ok: true, problems: [] })
+  assert.equal((await w.service.prepare(id)).ok, true)
 })
 
 test('activar: primero pausa la anterior, no enciende la nueva y se puede volver', async () => {
@@ -321,4 +330,92 @@ test('activar y continuar: si falla la anterior no cambia; si falla la nueva, ni
   assert.match(r.message, /sigue en pausa/)
   assert.equal(second.apify[ENV.APIFY_TOKEN].schedules[0].isEnabled, false)
   assert.equal(second.apify[TOKEN_B].schedules[0].isEnabled, false)
+})
+
+const EMPTY = { label: 'Vacía', token: TOKEN_B, authorized: true }
+
+test('cuenta totalmente vacía: con el token queda la infraestructura completa y extrayendo', async () => {
+  const w = setup()
+  const b = w.apify[TOKEN_B]
+  assert.deepEqual([b.tasks, b.webhooks, b.schedules], [[], [], []])
+
+  const { id, problems, created } = await w.service.create(EMPTY, 'op@x.com')
+  assert.deepEqual(problems, [])
+  assert.deepEqual(created, ['Task con 2 grupos y máximo de 9 publicaciones por grupo', 'webhook hacia Renta Segura', 'horario'])
+  // Registrar no enciende nada.
+  assert.equal(b.schedules[0].isEnabled, false)
+  const r = await w.service.activateAndResume(id, { ...GO, confirm: true })
+  assert.equal(r.ok, true)
+
+  const source = w.apify[ENV.APIFY_TOKEN]
+  const [task] = b.tasks
+  assert.equal(task.actId, source.tasks[0].actId)
+  assert.deepEqual(task.input, source.tasks[0].input, 'mismos grupos, máximo por grupo y ventana')
+  assert.deepEqual([b.webhooks[0].condition.actorTaskId, b.webhooks[0].requestUrl], [task.id, `https://renta/api/webhooks/apify?account=${id}`])
+  assert.deepEqual(b.webhooks[0].eventTypes, ['ACTOR.RUN.SUCCEEDED', 'ACTOR.RUN.FAILED', 'ACTOR.RUN.TIMED_OUT', 'ACTOR.RUN.ABORTED'])
+  assert.deepEqual([b.schedules[0].cronExpression, b.schedules[0].timezone, b.schedules[0].isEnabled], ['0 0 * * *', 'America/Tijuana', true])
+  assert.deepEqual([w.get(id).monthly_budget_usd, w.get(id).auto_pause, w.get(id).is_active], [4, true, true])
+  assert.equal(source.schedules[0].isEnabled, false, 'la anterior queda en pausa')
+  // El webhook que recibirá las corridas valida con la cuenta y el secreto creados.
+  const loaded = await loadAccount(w.store, { id }, ENV)
+  assert.deepEqual([loaded?.ready, loaded?.taskId], [true, task.id])
+  assert.equal(JSON.parse(b.webhooks[0].headersTemplate)['x-apify-secret'], loaded?.webhookSecret)
+  assert.ok(!w.log.some((l) => l.includes('/runs')), 'nunca lanza una corrida')
+})
+
+test('cuenta vacía: copia la configuración aunque la activa ya no responda', async () => {
+  const w = setup()
+  const { id } = await w.create()
+  await w.service.activate(id)
+  delete w.apify[TOKEN_B]
+  w.apify.tok_tercera_0000000000000 = { user: 'userC', used: 0, tasks: [], webhooks: [], schedules: [] }
+  const c = await w.service.create({ ...EMPTY, token: 'tok_tercera_0000000000000' }, 'op@x.com')
+  assert.deepEqual(c.problems, [])
+  assert.equal((w.apify.tok_tercera_0000000000000.tasks[0].input.startUrls as unknown[]).length, 2)
+})
+
+test('cuenta a medias: solo rellena lo que falta y no pisa lo configurado', async () => {
+  const w = setup()
+  const b = w.apify[TOKEN_B]
+  b.tasks.push({ id: 'mia', name: 'renta-segura-extraccion', actId: 'actor1', input: { resultsLimit: 5 } })
+  const { id, problems, created } = await w.service.create(EMPTY, 'op@x.com')
+  assert.deepEqual(problems, [])
+  assert.deepEqual(b.tasks.map((t) => t.id), ['mia'])
+  assert.deepEqual(b.tasks[0].input, { resultsLimit: 5, startUrls: ['g1', 'g2'], onlyPostsNewerThan: '1500 minutes' })
+  assert.equal(created[0], 'configuración de la Task completada')
+  // Vaciar los grupos se detecta y se repara al activar.
+  b.tasks[0].input.startUrls = []
+  assert.match((await w.service.check(id)).problems[0], /grupos de Facebook/)
+  assert.equal((await w.service.activateAndResume(id, { ...GO, confirm: true })).ok, true)
+  assert.deepEqual(b.tasks[0].input.startUrls, ['g1', 'g2'])
+})
+
+test('si borras la Task en Apify, se recrea y se reutiliza el horario que quedó suelto', async () => {
+  const w = setup()
+  const { id } = await w.create()
+  const b = w.apify[TOKEN_B]
+  b.tasks.length = 0
+  b.webhooks.length = 0
+  b.schedules[0].actions = []
+  assert.match((await w.service.check(id)).problems[0], /ya no existe/)
+  const r = await w.service.activateAndResume(id, { ...GO, confirm: true })
+  assert.equal(r.ok, true)
+  assert.match(r.message, /Se preparó: Task con 2 grupos/)
+  assert.deepEqual([b.tasks.length, b.webhooks.length, b.schedules.length], [1, 1, 1])
+})
+
+test('cuenta vacía: si el Actor no está disponible no cambia nada y lo explica', async () => {
+  const w = setup({ fail: (u, _m, p) => (u === 'userB' && p.startsWith('/acts/') ? 404 : undefined) })
+  const { id, problems } = await w.service.create(EMPTY, 'op@x.com')
+  assert.match(problems[0], /Actor de extracción no está disponible/)
+  await assert.rejects(w.service.activateAndResume(id, { ...GO, confirm: true }), /Actor de extracción/)
+  assert.equal(w.get(O).is_active, true)
+  assert.equal(w.apify[ENV.APIFY_TOKEN].schedules[0].isEnabled, true)
+})
+
+test('cuenta vacía: una plantilla sin máximo por grupo nunca se copia sin límite', async () => {
+  const w = setup()
+  delete w.apify[ENV.APIFY_TOKEN].tasks[0].input.resultsLimit
+  await w.service.create(EMPTY, 'op@x.com')
+  assert.equal(w.apify[TOKEN_B].tasks[0].input.resultsLimit, 9)
 })

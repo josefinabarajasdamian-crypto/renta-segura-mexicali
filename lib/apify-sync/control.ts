@@ -269,7 +269,12 @@ export function createApifyCall(token: string, opts: { fetchImpl?: FetchLike; ti
       signal,
       cache: 'no-store',
     })
-    if (!res.ok) throw new ControlError(`Apify respondió HTTP ${res.status} en ${method} ${path.split('?')[0]}`, 502, res.status)
+    if (!res.ok) {
+      // Del error de Apify solo se cita su tipo (un identificador), nunca el texto.
+      const type = ((await res.json().catch(() => null)) as { error?: { type?: unknown } } | null)?.error?.type
+      const detail = typeof type === 'string' && /^[a-z0-9-]{1,60}$/.test(type) ? `, ${type}` : ''
+      throw new ControlError(`Apify respondió HTTP ${res.status}${detail} en ${method} ${path.split('?')[0]}`, 502, res.status)
+    }
     return (await res.json()) as T
   }
 }

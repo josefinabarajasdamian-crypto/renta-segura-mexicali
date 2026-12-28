@@ -2,7 +2,7 @@
 // directos: recibe el almacén y el fetch, para probarlo de punta a punta.
 import { AccountStoreError, accountLimits, resolveAccount, type AccountRow, type AccountStore, type ApifyAccount, type Env } from './accounts.ts'
 import { assertCanResume, ControlError, createApifyCall, createApifyControl, defaultBudgetUsd, evaluateBudget, launchBlockReason, remainingUsd, type FetchLike, type MonthlyUsage } from './control.ts'
-import { createPausedSchedule, ensureTask, ensureWebhook, originalWebhookProblem, readIdentity, readTaskTemplate, webhookProblem, webhookUrl } from './provision.ts'
+import { createPausedSchedule, ensureTask, ensureWebhook, findTask, originalWebhookProblem, readIdentity, readTaskTemplate, taskInputProblem, webhookProblem, webhookUrl, type TaskTemplate } from './provision.ts'
 
 export interface ServiceDeps {
   store: AccountStore
@@ -120,13 +120,18 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         await control.monthlyUsage().then((u) => saveUsage(id, u)).catch((err) => problems.push(`Consumo: ${explain(err)}`))
         if (account.taskId) {
           try {
-            const taskId = await ensureTask(api, account.taskId, () => Promise.reject(new Error('sin plantilla')))
-            const webhook = row.is_original
-              ? await originalWebhookProblem(api, taskId)
-              : await webhookProblem(api, taskId, webhookUrl(baseUrl, id))
-            if (webhook) problems.push(webhook)
-            const schedules = await createApifyControl(account.token, taskId, { fetchImpl }).listTaskSchedules()
-            if (schedules.length === 0) problems.push(row.is_original ? 'La Task no tiene un Schedule en Apify.' : 'Falta el Schedule: usa "Preparar".')
+            const taskId = await findTask(api, account.taskId)
+            if (!taskId) problems.push('La Task ya no existe en Apify.')
+            else {
+              const [input, webhook, schedules] = await Promise.all([
+                taskInputProblem(api, taskId),
+                row.is_original ? originalWebhookProblem(api, taskId) : webhookProblem(api, taskId, webhookUrl(baseUrl, id)),
+                createApifyControl(account.token, taskId, { fetchImpl }).listTaskSchedules(),
+              ])
+              if (input) problems.push(input)
+              if (webhook) problems.push(webhook)
+              if (schedules.length === 0) problems.push('Falta el Schedule de la extracción.')
+            }
           } catch (err) {
             problems.push(`Task: ${explain(err)}`)
           }
@@ -141,37 +146,55 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     return { ok: problems.length === 0, problems }
   }
 
-  /** Crea en Apify lo que falte (Task, webhook y Schedule en pausa). */
-  async function prepare(id: string): Promise<{ ok: boolean; problems: string[] }> {
+  /**
+   * Configuración de extracción del proyecto. Se lee de la cuenta activa; si no
+   * se puede, de la original o de cualquier otra ya conectada.
+   */
+  async function projectTemplate(id: string, rows: AccountRow[]): Promise<TaskTemplate> {
+    const rank = (r: AccountRow) => (r.is_active ? 0 : r.is_original ? 1 : 2)
+    const sources = rows.filter((r) => r.id !== id).sort((a, b) => rank(a) - rank(b))
+    const failures: string[] = []
+    for (const source of sources) {
+      try {
+        const from = await resolve(source)
+        if (!from.ready) throw new ControlError(from.problems.join(', '))
+        return await readTaskTemplate(call(from.token), from.taskId, await controlFor(from).listTaskSchedules())
+      } catch (err) {
+        failures.push(`"${source.label}": ${explain(err)}`)
+      }
+    }
+    throw new ControlError(`No se pudo leer la configuración de extracción del proyecto. ${failures.join(' ')}`)
+  }
+
+  /**
+   * Crea en Apify lo que falte, también en una cuenta vacía: Task (Actor,
+   * grupos y máximos), webhook y Schedule en pausa. No lanza nada ni gasta.
+   */
+  async function prepare(id: string): Promise<{ ok: boolean; problems: string[]; created: string[] }> {
     const { row, rows } = await find(id)
-    if (row.is_original) return check(id)
+    if (row.is_original) return { ...(await check(id)), created: [] }
     const secrets = await store.secrets(id)
     if (!secrets) throw new ControlError('Las credenciales no están disponibles. Vuelve a guardar el token.')
-    const api = call(secrets.token)
-    // Se copia la configuración de la cuenta activa (o de la original).
-    const template = async () => {
-      const source = rows.find((r) => r.is_active && r.id !== id) ?? rows.find((r) => r.is_original)
-      const from = source && (await resolve(source))
-      if (!from?.ready) throw new ControlError('No hay una cuenta configurada de la cual copiar la Task. Escribe el ID de una Task existente.')
-      const schedules = await controlFor(from).listTaskSchedules()
-      return readTaskTemplate(call(from.token), from.taskId, schedules)
-    }
-    const taskId = await ensureTask(api, row.task_id, template)
+    const api = call(secrets.token, 40_000)
+    let cached: Promise<TaskTemplate> | null = null
+    const template = () => (cached ??= projectTemplate(id, rows))
+    const created: string[] = []
+    const taskId = await ensureTask(api, row.task_id, template, created)
     if (taskId !== row.task_id) await store.update(id, { task_id: taskId })
-    await ensureWebhook(api, taskId, webhookUrl(baseUrl, id), secrets.webhookSecret)
+    await ensureWebhook(api, taskId, webhookUrl(baseUrl, id), secrets.webhookSecret, created)
     const schedules = await createApifyControl(secrets.token, taskId, { fetchImpl }).listTaskSchedules()
-    if (schedules.length === 0) await createPausedSchedule(api, taskId, (await template().catch(() => null))?.schedule ?? null)
-    return check(id)
+    if (schedules.length === 0) await createPausedSchedule(api, taskId, (await template()).schedule, created)
+    return { ...(await check(id)), created }
   }
 
   async function assertNewUser(rows: AccountRow[], userId: string) {
     for (const r of rows) {
-      if (r.apify_user_id === userId) throw new ControlError(`Esa cuenta de Apify ya está registrada como "${r.label}".`)
+      if (r.apify_user_id === userId) throw new ControlError(`Esa cuenta de Apify ya está registrada como "${r.label}". Elígela en el selector.`)
       if (r.apify_user_id) continue
       // La original aún no se ha identificado: se compara en vivo.
       const known = await resolve(r)
       const identity = known.token ? await readIdentity(call(known.token)).catch(() => null) : null
-      if (identity?.id === userId) throw new ControlError(`Esa cuenta de Apify ya está registrada como "${r.label}".`)
+      if (identity?.id === userId) throw new ControlError(`Esa cuenta de Apify ya está registrada como "${r.label}". Elígela en el selector.`)
     }
   }
 
@@ -207,7 +230,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     check,
     prepare,
 
-    async create(input: Record<string, unknown>, email: string): Promise<{ id: string; problems: string[] }> {
+    async create(input: Record<string, unknown>, email: string): Promise<{ id: string; problems: string[]; created: string[] }> {
       const label = parseLabel(input.label)
       const token = parseToken(input.token)
       // Sin indicarlo se usa el presupuesto predeterminado; null = sin tope.
@@ -234,13 +257,14 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         authorizedBy: email,
         authorizationRef: typeof input.authorizationRef === 'string' ? input.authorizationRef.slice(0, 200) : '',
       })
-      // La cuenta ya quedó guardada: si la preparación falla se reintenta con "Preparar".
+      // La cuenta ya quedó guardada: si la preparación falla se reintenta al activarla.
       try {
-        return { id, problems: (await prepare(id)).problems }
+        const { problems, created } = await prepare(id)
+        return { id, problems, created }
       } catch (err) {
         const detail = err instanceof ControlError ? explain(err) : reason(err)
         await store.update(id, { last_checked_at: new Date().toISOString(), last_check_ok: false, last_check_detail: detail.slice(0, 500) })
-        return { id, problems: [detail] }
+        return { id, problems: [detail], created: [] }
       }
     },
 
@@ -295,14 +319,19 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
     },
 
     /**
-     * "Activar cuenta y continuar": comprueba la cuenta, completa lo que le
+     * "Conectar y activar": comprueba la cuenta, completa lo que le
      * falte, revisa el presupuesto, pausa la anterior, cambia y reactiva. Todo
      * lo que puede fallar va antes del cambio; si lo último que falla es
      * reactivar, ninguna cuenta queda gastando.
      */
     async activateAndResume(id: string, o: { usdPerPost: number; confirm: boolean }): Promise<{ ok: boolean; message: string; nextRunAt: string | null }> {
       let state = await check(id)
-      if (!state.ok && !(await find(id)).row.is_original) state = await prepare(id)
+      let added = ''
+      if (!state.ok && !(await find(id)).row.is_original) {
+        const prepared = await prepare(id)
+        state = prepared
+        if (prepared.created.length > 0) added = ` Se preparó: ${prepared.created.join(', ')}.`
+      }
       if (!state.ok) throw new ControlError(`No se activó la cuenta. ${state.problems.join(' ')}`)
       const { row, rows } = await find(id)
       const control = controlFor(await resolve(row), 30_000)
@@ -314,7 +343,7 @@ export function createAccountService({ store, env, baseUrl, newSecret, fetchImpl
         return { ok: false, nextRunAt: null, message: `"${row.label}" es la cuenta activa, pero su extracción sigue en pausa: ${reason(err)}. Vuelve a intentarlo.${note}` }
       }
       const schedules = await control.listTaskSchedules().catch(() => [])
-      return { ok: true, nextRunAt: schedules.find((s) => s.enabled)?.nextRunAt ?? null, message: `Extracción activa con "${row.label}".${note}` }
+      return { ok: true, nextRunAt: schedules.find((s) => s.enabled)?.nextRunAt ?? null, message: `Extracción activa con "${row.label}".${added}${note}` }
     },
 
     /** Pausa la extracción de cualquier cuenta (p. ej. una inactiva que quedó encendida). */

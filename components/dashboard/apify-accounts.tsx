@@ -110,7 +110,8 @@ function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps &
       </div>
       {budget === null ? (
         <p className="text-muted-foreground">
-          Presupuesto: hasta {usd(defaultBudget)} por ciclo, con corte automático.{' '}
+          Se preparan solos los grupos, el horario, los límites y el webhook, copiados del proyecto. Presupuesto: hasta {usd(defaultBudget)} por ciclo, con
+          corte automático.{' '}
           <button type="button" className="font-semibold text-primary underline" onClick={() => setBudget(String(defaultBudget))}>
             Cambiar
           </button>
@@ -123,7 +124,7 @@ function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps &
       <div className="flex flex-wrap gap-2">
         <Button type="submit" size="sm" disabled={busy || !authorized}>
           {busy && <Loader2 className="size-3.5 animate-spin" />}
-          {busy ? 'Validando y preparando…' : 'Validar y registrar'}
+          {busy ? 'Preparando la cuenta…' : 'Conectar y activar'}
         </Button>
         <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onCancel}>
           Cancelar
@@ -226,32 +227,53 @@ export function ApifyAccounts({
   /** Cuenta elegida en el selector; sin elegir, la activa. */
   const [chosen, setChosen] = useState<string | null>(null)
 
-  async function send(key: string, body: Record<string, unknown>, question?: string) {
-    if (question && !window.confirm(question)) return
+  type Result = { ok?: boolean; message: string; id?: string; nextRunAt?: string | null }
+  const post = (body: Record<string, unknown>) => postWithBudgetConfirm<Result>('/api/apify/accounts', body, (w) => window.confirm(w), 60_000)
+
+  function show(res: Result | null, before = '') {
+    const next = res?.nextRunAt ? ` Próxima corrida: ${new Date(res.nextRunAt).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })}.` : ''
+    const declined = before ? 'La extracción no se activó.' : 'Sin cambios.'
+    setNotice({ ok: res?.ok !== false, text: `${before} ${res ? res.message + next : declined}`.trim() })
+  }
+
+  async function run(key: string, work: () => Promise<void>) {
     setBusy(key)
     setNotice(null)
     try {
-      const res = await postWithBudgetConfirm<{ ok?: boolean; message: string; id?: string; nextRunAt?: string | null }>(
-        '/api/apify/accounts',
-        body,
-        (w) => window.confirm(w),
-        60_000,
-      )
-      if (!res) {
-        setNotice({ ok: true, text: 'Sin cambios.' })
-        return
-      }
-      const next = res.nextRunAt ? ` Próxima corrida: ${new Date(res.nextRunAt).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })}.` : ''
-      setNotice({ ok: res.ok !== false, text: res.message + next })
-      // Con el formulario se va también el token de la memoria del navegador.
-      setForm(null)
-      if (res.id) setChosen(res.id)
+      await work()
     } catch (err) {
       setNotice({ ok: false, text: err instanceof ApiError ? err.message : 'No se pudo completar la operación' })
     } finally {
       await onChanged()
       setBusy(null)
     }
+  }
+
+  async function send(key: string, body: Record<string, unknown>, question?: string) {
+    if (question && !window.confirm(question)) return
+    await run(key, async () => {
+      show(await post(body))
+      setForm(null)
+    })
+  }
+
+  /** Alta completa: registra, prepara Apify y, si el presupuesto lo permite, activa. */
+  async function connect(body: Record<string, unknown>) {
+    await run('create', async () => {
+      const added = await post(body)
+      // Con el formulario se va también el token de la memoria del navegador.
+      setForm(null)
+      if (!added?.id) return
+      setChosen(added.id)
+      if (added.ok === false) return show(added)
+      setBusy('activate')
+      try {
+        show(await post({ action: 'activate_resume', id: added.id }), added.message)
+      } catch (err) {
+        const why = err instanceof ApiError ? err.message : 'Vuelve a intentarlo.'
+        setNotice({ ok: false, text: `${added.message} La extracción no se activó: ${why}` })
+      }
+    })
   }
 
   const accounts = data?.accounts ?? []
@@ -299,12 +321,7 @@ export function ApifyAccounts({
         </p>
       )}
       {form?.mode === 'create' && (
-        <NewAccountForm
-          defaultBudget={defaultBudgetUsd(accounts)}
-          busy={busy === 'create'}
-          onSubmit={(body) => send('create', body)}
-          onCancel={() => setForm(null)}
-        />
+        <NewAccountForm defaultBudget={defaultBudgetUsd(accounts)} busy={busy === 'create'} onSubmit={connect} onCancel={() => setForm(null)} />
       )}
 
       {selected && form?.mode !== 'create' && (
@@ -324,7 +341,7 @@ export function ApifyAccounts({
                 onClick={() => send('activate', { action: 'activate_resume', id: selected.id })}
               >
                 {busy === 'activate' ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-                {busy === 'activate' ? 'Comprobando y activando…' : 'Activar cuenta y continuar'}
+                {busy === 'activate' ? 'Conectando y activando…' : 'Conectar y activar'}
               </Button>
               <p className={selected.blocked ? 'text-destructive' : 'text-muted-foreground'}>
                 {selected.blocked
