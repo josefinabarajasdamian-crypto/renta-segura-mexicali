@@ -1,10 +1,13 @@
 // Une el centro de control con Supabase y las variables del servidor.
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { NextResponse } from 'next/server'
 import { createAccountService, toControlError } from './account-service'
 import { createAccountStore, loadAccount } from './accounts'
-import { createLaunchRequests, loadUsdPerPost, resolveApifyTaskId } from './adapters'
+import { buildSyncConfig } from './config'
+import { drainQueue, type RunStats } from './core'
+import { createApifySource, createGeminiProcessor, createLaunchRequests, createPlanStore, createSupabaseSyncStore, loadUsdPerPost, resolveApifyTaskId } from './adapters'
+import { plannerStep } from './planner-service'
 
 /** Las vistas previas comparten base de datos y cuentas con producción: solo leen. */
 export const isPreview = () => process.env.VERCEL_ENV === 'preview'
@@ -32,7 +35,23 @@ export function createControlCenter(admin: SupabaseClient, origin = '') {
     project: () => accounts.project(),
     assertDeliverable: accounts.assertDeliverable,
   }
-  return { store, accounts, launch }
+  const plans = createPlanStore(admin)
+  const planner = { ...launch, store, plans }
+  return { store, accounts, launch, plans, planner, plannerStep: () => plannerStep(planner) }
+}
+
+/**
+ * Clasifica lo ya extraído y pagado; no gasta en Apify. Con la cuenta activa lista
+ * también recupera corridas interrumpidas (relee su dataset).
+ */
+export async function drainPending(admin: SupabaseClient, geminiKey: string, deadlineMs: number, holder: string): Promise<RunStats> {
+  const account = await loadAccount(createAccountStore(admin), 'active').catch(() => null)
+  const token = account?.token ?? ''
+  const taskId = token && account?.taskId ? await resolveApifyTaskId(token, account.taskId).catch(() => '') : ''
+  return drainQueue(
+    { store: createSupabaseSyncStore(admin, account?.id), apify: createApifySource(token, taskId), processor: createGeminiProcessor(admin, geminiKey), holder: `${holder}:${randomUUID()}` },
+    buildSyncConfig(taskId, deadlineMs),
+  )
 }
 
 /** Respuesta de error sin detalles internos ni credenciales. */

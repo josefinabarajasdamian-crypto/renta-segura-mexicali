@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
 import type { ApifyRunUsage } from './cost'
 import type { LaunchRequests } from './launch'
+import type { PlanRow, PlanStore } from './planner-service'
 import { usdPerPostFrom } from './control'
 import {
   NonRetryableError,
@@ -47,7 +48,7 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
         ...(accountId ? { p_account_id: accountId } : {}),
       })
       if (error) fail('resolve_import_request', error)
-      const row = (data as Array<{ id: string; kind: 'manual' | 'recovery'; group_key: string | null }> | null)?.[0]
+      const row = (data as Array<{ id: string; kind: 'manual' | 'recovery' | 'scheduled'; group_key: string | null }> | null)?.[0]
       return row ? { id: row.id, kind: row.kind, groupKey: row.group_key } : null
     },
 
@@ -288,13 +289,51 @@ async function apifyFetch(path: string, token: string, timeoutMs = 15_000, init:
 // APIFY_TASK_ID puede venir como "usuario~nombre"; actorTaskId de una
 // corrida es el ID real. Se resuelve una vez por instancia.
 const taskIdCache = new Map<string, string>()
+/** Planes diarios y su avance. */
+export function createPlanStore(admin: SupabaseClient): PlanStore {
+  const COLUMNS = 'id, plan_date, status, budget, decisions, batches, reason'
+  return {
+    async plan(date) {
+      const { data, error } = await admin.from('extraction_plans').select(COLUMNS).eq('plan_date', date).maybeSingle()
+      if (error) fail('extraction_plans', error)
+      return data as unknown as PlanRow | null
+    },
+    async createPlan(p) {
+      const { data, error } = await admin.from('extraction_plans').insert(p).select(COLUMNS).single()
+      if (error?.code === '23505') return null
+      if (error) fail('extraction_plans (crear)', error)
+      return data as unknown as PlanRow
+    },
+    async finishPlan(id, status, reason) {
+      const { error } = await admin.from('extraction_plans').update({ status, reason, updated_at: new Date().toISOString() }).eq('id', id)
+      if (error) fail('extraction_plans (cerrar)', error)
+    },
+    async planRequests(planId) {
+      const { data, error } = await admin.from('import_requests').select('plan_batch, status, completed_at, created_at, apify_run_id').eq('plan_id', planId)
+      if (error) fail('import_requests (plan)', error)
+      const rows = (data ?? []) as Array<{ plan_batch: number; status: string; completed_at: string | null; created_at: string; apify_run_id: string | null }>
+      // Una corrida que terminó mal no completa su solicitud, pero sí deja su registro.
+      const runIds = rows.filter((r) => !r.completed_at && r.apify_run_id).map((r) => r.apify_run_id as string)
+      const ended = runIds.length > 0 ? await admin.from('apify_sync_runs').select('apify_run_id').in('apify_run_id', runIds).neq('status', 'running') : null
+      if (ended?.error) fail('apify_sync_runs (plan)', ended.error)
+      const done = new Set((ended?.data ?? []).map((r) => r.apify_run_id as string))
+      return rows.map((r) => ({ batch: r.plan_batch, created_at: r.created_at, finished: Boolean(r.completed_at) || r.status === 'failed' || (r.apify_run_id !== null && done.has(r.apify_run_id)) }))
+    },
+    async gaps() {
+      const { data, error } = await admin.from('fb_group_checkpoints').select('group_key, recovery_from').eq('needs_recovery', true).not('recovery_from', 'is', null)
+      if (error) fail('fb_group_checkpoints (huecos)', error)
+      return new Map((data ?? []).map((r) => [r.group_key as string, r.recovery_from as string]))
+    },
+  }
+}
+
 /** Solicitudes de extracción, cada una con su cuenta. */
 export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
   return {
     async create(r) {
       const { data, error } = await admin
         .from('import_requests')
-        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd } : {}) })
+        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId, max_cost_usd: r.maxCostUsd } : {}), ...(r.plan ? { plan_id: r.plan.id, plan_batch: r.plan.batch } : {}) })
         .select('id')
         .single()
       if (error || !data) fail('import_requests (crear)', error)

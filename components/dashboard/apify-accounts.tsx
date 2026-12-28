@@ -104,8 +104,8 @@ function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps &
       </div>
       {budget === null ? (
         <p className="text-muted-foreground">
-          Se preparan solos los grupos, el horario, los límites y el webhook, con la configuración del proyecto. Presupuesto: hasta {usd(defaultBudget)} por
-          ciclo, con corte automático.{' '}
+          Se preparan solos los grupos, los límites y el webhook, con la configuración del proyecto. Presupuesto: hasta {usd(defaultBudget)} por ciclo, con
+          corte automático.{' '}
           <button type="button" className="font-semibold text-primary underline" onClick={() => setBudget(String(defaultBudget))}>
             Cambiar
           </button>
@@ -221,13 +221,12 @@ export function ApifyAccounts({
   /** Cuenta elegida en el selector; sin elegir, la activa. */
   const [chosen, setChosen] = useState<string | null>(null)
 
-  type Result = { ok?: boolean; message: string; id?: string; nextRunAt?: string | null }
+  type Result = { ok?: boolean; message: string; id?: string }
   const post = (body: Record<string, unknown>) => postWithBudgetConfirm<Result>('/api/apify/accounts', body, (w) => window.confirm(w), 60_000)
 
   function show(res: Result | null, before = '') {
-    const next = res?.nextRunAt ? ` Próxima corrida: ${new Date(res.nextRunAt).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })}.` : ''
     const declined = before ? 'La extracción no se activó.' : 'Sin cambios.'
-    setNotice({ ok: res?.ok !== false, text: `${before} ${res ? res.message + next : declined}`.trim() })
+    setNotice({ ok: res?.ok !== false, text: `${before} ${res ? res.message : declined}`.trim() })
   }
 
   async function run(key: string, work: () => Promise<void>) {
@@ -342,7 +341,7 @@ export function ApifyAccounts({
                   ? `${selected.blocked}${selected.usage?.cycleEnd ? ` El ciclo se renueva el ${day(selected.usage.cycleEnd)}.` : ''}`
                   : selected.isActive
                     ? 'La extracción está en pausa. Al reactivarla volverá a consumir crédito.'
-                    : `Se pausa "${active?.label ?? 'la actual'}" y las extracciones programadas siguen con "${selected.label}", que consumirá su propio crédito.`}
+                    : `Se pausa "${active?.label ?? 'la actual'}" y el plan diario sigue con "${selected.label}", que consumirá su propio crédito.`}
               </p>
             </>
           )}
@@ -377,7 +376,7 @@ export function ApifyAccounts({
                   {a.connection.ok === false && a.connection.detail && <p className="text-destructive">{a.connection.detail}</p>}
                   <UsageBar account={a} />
                   <p className="text-muted-foreground">
-                    Extracción programada: {a.scheduleEnabled === null ? 'sin datos' : a.scheduleEnabled ? 'activa' : 'en pausa'}
+                    Extracción: {a.scheduleEnabled === null ? 'sin datos' : a.scheduleEnabled ? 'activa' : 'en pausa'}
                     {a.authorization &&
                       ` · Autorización confirmada por ${a.authorization.by ?? '—'} el ${day(a.authorization.at)}${a.authorization.ref ? ` (${a.authorization.ref})` : ''}`}
                   </p>

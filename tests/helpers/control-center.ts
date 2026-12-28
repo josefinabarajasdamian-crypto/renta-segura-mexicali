@@ -5,6 +5,8 @@ import { createAccountService } from '../../lib/apify-sync/account-service.ts'
 import { AccountStoreError, loadAccount, type AccountRow, type AccountStore, type Secrets } from '../../lib/apify-sync/accounts.ts'
 import { launchManual, launchRecovery, type LaunchRequests } from '../../lib/apify-sync/launch.ts'
 import { OPS_LOCK } from '../../lib/apify-sync/ops-lock.ts'
+import { plannerStep, type PlannerDeps, type PlanRow, type PlanStore } from '../../lib/apify-sync/planner-service.ts'
+import type { GroupPerformance } from '../../lib/apify-sync/planner.ts'
 import type { FbGroup, Project } from '../../lib/apify-sync/project.ts'
 
 export const O = 'id-original'
@@ -54,7 +56,7 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
     [TOKEN_C]: empty('userC'),
   }
   const actor: Json = { id: 'actor1', isPublic: true, actorPermissionLevel: 'LIMITED_PERMISSIONS' }
-  const ctl = { fault: o.fault, seq: 0, gapOpen: true }
+  const ctl = { fault: o.fault, seq: 0, gapOpen: true, configFails: false }
   const log: string[] = []
 
   const fetchImpl = async (url: string, init: RequestInit = {}) => {
@@ -120,7 +122,7 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
   }
   const rows: AccountRow[] = [{ ...blank, id: O, label: 'Cuenta principal', is_original: true, is_active: true }]
   const vault = new Map<string, Secrets>()
-  const db: { project: Project | null; source: string | null; deleted: Map<string, FbGroup>; initial: unknown; steps: string[] } = { project: null, source: null, deleted: new Map(), initial: null, steps: [] }
+  const db: { project: Project | null; source: string | null; deleted: Map<string, FbGroup>; initial: unknown; steps: string[]; appUrl: string | null } = { appUrl: null, project: null, source: null, deleted: new Map(), initial: null, steps: [] }
   const locks = new Map<string, { holder: string; expires: number }>()
   const get = (id: string) => rows.find((r) => r.id === id) as AccountRow
   const bump = () => db.project && (db.project.config.version += 1)
@@ -162,14 +164,21 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
       if (db.project) return
       db.initial = p.initialState
       db.source = p.sourceAccountId
-      db.project = { config: { ...structuredClone(p.config), version: 1, restored_at: null }, groups: p.groups.map((g) => ({ group_key: g.key, url: g.url, name: null, status: 'active', results_limit: null })) }
+      db.project = { config: { ...structuredClone(p.config), version: 1, restored_at: null, planner_enabled: false, run_hour: 7, exploration_share: 0.15, recovery_share: 0.1, overhead_usd_per_post: 0 }, groups: p.groups.map((g) => ({ group_key: g.key, url: g.url, name: null, status: 'active', results_limit: null, priority: 2 })) }
     },
     backup: async () => (db.initial ? { sourceAccountId: db.source, state: structuredClone(db.initial) as Json } : null),
     setRestored: async (on) => void (((db.project as Project).config.restored_at = on ? 'hoy' : null), bump()),
-    updateConfig: async (patch) => void (Object.assign((db.project as Project).config, structuredClone(patch)), bump()),
+    updateConfig: async (patch) => {
+      if (ctl.configFails) throw new AccountStoreError('x', { code: '57014' })
+      const { app_url, ...rest } = structuredClone(patch)
+      if (app_url) db.appUrl = app_url
+      Object.assign((db.project as Project).config, rest)
+      // Como el disparador real: encender el plan o cambiar la hora no exige sincronizar.
+      if (!('planner_enabled' in rest || 'run_hour' in rest)) bump()
+    },
     putGroup: async (g) => {
       const p = db.project as Project
-      p.groups = [...p.groups.filter((x) => x.group_key !== g.key), { group_key: g.key, url: g.url, name: g.name, status: 'active', results_limit: g.resultsLimit }]
+      p.groups = [...p.groups.filter((x) => x.group_key !== g.key), { group_key: g.key, url: g.url, name: g.name, status: 'active', results_limit: g.resultsLimit, priority: 2 }]
       bump()
     },
     updateGroup: async (key, { deleted_at, ...patch }) => {
@@ -179,15 +188,35 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
       bump()
     },
     groupHistory: async () => [],
+    performance: async () => performance,
   }
   const service = createAccountService({ store, env: ENV, baseUrl: 'https://renta/', newSecret: () => 'secreto-nuevo', fetchImpl, usdPerPost: async () => 0.007, committedUsd: async (id) => launchRequests.committedUsd(id) })
   const connect = (token = TOKEN_B, over: Json = {}) => service.connect({ token, authorized: true, ...over }, 'op@x.com')
 
+  // ---- Planificador ----
+  const performance: GroupPerformance[] = []
+  /** 28/12/2026, 8:00 en Tijuana. */
+  const clock = { now: Date.parse('2026-12-28T16:00:00Z') }
+  const plans: PlanRow[] = []
+  const gaps = new Map<string, string>()
+  const planStore: PlanStore = {
+    plan: async (date) => plans.find((p) => p.plan_date === date) ?? null,
+    createPlan: async ({ account_id: _account, ...p }) => {
+      if (plans.some((x) => x.plan_date === p.plan_date)) return null
+      plans.push({ id: `plan${plans.length + 1}`, ...structuredClone(p) })
+      return plans[plans.length - 1]
+    },
+    finishPlan: async (id, status, reason) => void Object.assign(plans.find((p) => p.id === id) as object, { status, reason }),
+    planRequests: async (id) => requests.filter((r) => r.plan?.id === id).map((r) => ({ batch: r.plan?.batch as number, finished: Boolean(r.done) || r.status === 'failed', created_at: new Date(r.at).toISOString() })),
+    gaps: async () => gaps,
+  }
+
   // ---- Lanzamientos ----
-  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean; max?: number }> = []
+  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean; max?: number; plan?: { id: string; batch: number }; at: number }> = []
   const launchRequests: LaunchRequests = {
     create: async (r) => {
-      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input, max: r.maxCostUsd })
+      if (r.plan && requests.some((q) => q.plan?.id === r.plan?.id && q.plan?.batch === r.plan?.batch)) throw new AccountStoreError('x', { code: '23505' })
+      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input, max: r.maxCostUsd, plan: r.plan, at: clock.now })
       return `req${requests.length}`
     },
     link: async (id, runId) => void Object.assign(requests.find((r) => r.id === id) as object, { status: 'linked', runId }),
@@ -201,9 +230,13 @@ export function setup(o: { fault?: (user: string, method: string, path: string) 
     lock: store, activeAccount: () => loadAccount(store, 'active', ENV), resolveTaskId: async (a: { taskId: string }) => a.taskId, requests: launchRequests,
     usdPerPost: async () => 0.007, fetchImpl, project: () => service.project(), assertDeliverable: service.assertDeliverable,
   }
+  const plannerDeps: PlannerDeps = { ...deps, store, plans: planStore }
   return {
+    performance, clock, plans, gaps, plannerDeps,
+    step: () => plannerStep(plannerDeps, clock.now),
+    plannerOn: () => Boolean(db.project?.config.planner_enabled),
     apify, actor, ctl, log, rows, vault, db, locks, store, service, connect, get, requests,
-    manual: (over: { from?: string } = {}) => launchManual(deps, over),
+    manual: (over: { from?: string; confirm?: boolean } = {}) => launchManual(deps, { confirm: true, ...over }),
     recover: (accountId: string, limit = 60) => launchRecovery(deps, accountId, 'req-rec', { startUrls: [{ url: G1 }], resultsLimit: limit, onlyPostsNewerThan: '2026-12-27' }),
     enabled: (token: string) => apify[token].schedules.map((s) => s.isEnabled),
     holdLock: (ms: number) => locks.set(OPS_LOCK, { holder: 'otro', expires: Date.now() + ms }),

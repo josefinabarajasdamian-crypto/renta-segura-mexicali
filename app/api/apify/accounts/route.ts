@@ -43,7 +43,7 @@ export async function POST(req: Request) {
   if (!body || (!['connect', 'maintain', 'restore'].includes(String(action)) && !id)) return NextResponse.json({ error: 'Solicitud no válida' }, { status: 400 })
 
   try {
-    let result: { message: string | null; ok?: boolean; id?: string; nextRunAt?: string | null }
+    let result: { message: string | null; ok?: boolean; id?: string }
     switch (action) {
       case 'connect': {
         const r = await accounts.connect(body, auth.email)
@@ -72,7 +72,7 @@ export async function POST(req: Request) {
         result = await accounts.activate(id as string)
         break
       case 'activate_resume':
-        result = await accounts.activateAndResume(id as string, { confirm: body.confirm === true })
+        result = await accounts.activateAndResume(id as string)
         break
       case 'pause':
         result = await accounts.pause(id as string)

@@ -364,7 +364,6 @@ export function SyncMonitor() {
               <FbGroups checkpoints={data.checkpoints} version={data} onChanged={refresh} />
 
               <ExtractionControls
-                schedule={data.schedule}
                 control={data.control}
                 onChanged={refresh}
               />
@@ -373,15 +372,9 @@ export function SyncMonitor() {
                 <Stat label="Última exitosa" value={formatDate(data.lastSuccessAt)} />
                 <Stat label="Última fallida" value={formatDate(data.lastFailureAt)} alert={Boolean(data.lastFailureAt)} />
                 <Stat
-                  label="Próxima prevista"
-                  value={
-                    data.schedule == null
-                      ? 'No disponible'
-                      : data.schedule.enabled
-                        ? formatDate(data.schedule.nextRunAt)
-                        : 'Schedule inactivo'
-                  }
-                  hint="Según el Schedule de Apify que ejecuta la Task"
+                  label="Extracción"
+                  value={data.control.plannerEnabled ? `Diaria, desde las ${data.control.runHour}:00` : data.schedule?.enabled ? 'Horario de Apify' : 'En pausa'}
+                  hint="El plan del día lo decide Renta Segura según el presupuesto y lo que aporta cada grupo"
                 />
                 <Stat label="Nuevas (24 h)" value={data.last24h.received} hint="Publicaciones nuevas o modificadas recibidas" />
                 <Stat label="Duplicados evitados (24 h)" value={data.last24h.duplicatesAvoided} />
@@ -408,24 +401,9 @@ export function SyncMonitor() {
                       : `Apify no respondió: ${data.apifyCost.extracted30d} resultados × $${data.apifyCost.pricePer1000}/1000. Solo cubre resultados, no cómputo: es un mínimo.`
                   }
                 />
-                <Stat
-                  label="Proyección cada 15 min"
-                  value={
-                    data.apifyCost.real
-                      ? `$${data.apifyCost.real.monthlyUsdAt15min}/mes`
-                      : data.apifyCost.projectedMonthlyUsdAt15min != null
-                        ? `$${data.apifyCost.projectedMonthlyUsdAt15min}/mes`
-                        : '—'
-                  }
-                  hint={
-                    data.apifyCost.real
-                      ? `$${data.apifyCost.real.avgPerRunUsd}/corrida (${data.apifyCost.real.basis}) × 2,880 corridas/mes. Cada hora: $${data.apifyCost.real.monthlyUsdAt60min}/mes. Orientativo.`
-                      : 'Promedio de resultados por corrida × 2,880 corridas/mes (solo resultados, es un mínimo)'
-                  }
-                />
               </div>
 
-              {gapGroups.length > 0 && (
+              {!data.control.plannerEnabled && gapGroups.length > 0 && (
                 <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
                   {gapGroups.length} grupo(s) con hueco o sin extracción exitosa reciente
                   {data.activeRecoveries > 0 ? ` · ${data.activeRecoveries} recuperación(es) en curso` : ''}. Si la

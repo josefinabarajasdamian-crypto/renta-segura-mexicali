@@ -8,6 +8,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Limits } from './control'
 import type { LockStore } from './ops-lock'
+import type { GroupPerformance } from './planner'
 import type { ExtractionConfig, FbGroup, Project } from './project'
 
 export type Env = Record<string, string | undefined>
@@ -158,14 +159,14 @@ export interface HistoryRow {
 }
 
 export interface NewProject {
-  config: Omit<ExtractionConfig, 'version' | 'restored_at'>
+  config: Pick<ExtractionConfig, 'actor_id' | 'input' | 'task_options' | 'cron' | 'timezone' | 'default_budget_usd'>
   groups: Array<{ key: string; url: string }>
   sourceAccountId: string | null
   /** Lo que tenía la Task, para poder volver. */
   initialState: Record<string, unknown>
 }
 
-export type GroupPatch = Partial<Pick<FbGroup, 'name' | 'status' | 'results_limit'>> & { deleted_at?: string | null }
+export type GroupPatch = Partial<Pick<FbGroup, 'name' | 'status' | 'results_limit' | 'priority'>> & { deleted_at?: string | null }
 
 export interface GroupHistory {
   group_key: string
@@ -182,13 +183,14 @@ export interface AccountStore extends LockStore {
   /** Null si todavía no se ha inicializado. */
   project(): Promise<Project | null>
   initProject(p: NewProject, by: string): Promise<void>
-  updateConfig(patch: Partial<Pick<ExtractionConfig, 'input' | 'cron'>>, by: string): Promise<void>
+  updateConfig(patch: Partial<Pick<ExtractionConfig, 'input' | 'planner_enabled' | 'run_hour'>> & { app_url?: string }, by: string): Promise<void>
   backup(): Promise<{ sourceAccountId: string | null; state: Record<string, unknown> } | null>
   setRestored(restored: boolean): Promise<void>
   /** Agrega un grupo o recupera uno eliminado. */
   putGroup(g: { key: string; url: string; name: string | null; resultsLimit: number | null }, by: string): Promise<void>
   updateGroup(key: string, patch: GroupPatch): Promise<void>
   groupHistory(): Promise<GroupHistory[]>
+  performance(days: number): Promise<GroupPerformance[]>
   list(): Promise<AccountRow[]>
   secrets(id: string): Promise<Secrets | null>
   create(account: NewAccount): Promise<string>
@@ -269,14 +271,14 @@ export function createAccountStore(admin: SupabaseClient): AccountStore {
     },
     async project() {
       const [config, groups] = await Promise.all([
-        admin.from('apify_extraction_config').select('actor_id, input, task_options, cron, timezone, default_budget_usd, version, restored_at').maybeSingle(),
-        admin.from('fb_groups').select('group_key, url, name, status, results_limit').is('deleted_at', null).order('created_at').order('group_key'),
+        admin.from('apify_extraction_config').select('actor_id, input, task_options, cron, timezone, default_budget_usd, version, restored_at, planner_enabled, run_hour, exploration_share, recovery_share, overhead_usd_per_post').maybeSingle(),
+        admin.from('fb_groups').select('group_key, url, name, status, results_limit, priority').is('deleted_at', null).order('created_at').order('group_key'),
       ])
       if (config.error) throw new AccountStoreError('apify_extraction_config', config.error)
       if (groups.error) throw new AccountStoreError('fb_groups', groups.error)
       if (!config.data) return null
       const c = config.data as unknown as ExtractionConfig
-      return { config: { ...c, default_budget_usd: Number(c.default_budget_usd) }, groups: (groups.data ?? []) as unknown as FbGroup[] }
+      return { config: { ...c, default_budget_usd: Number(c.default_budget_usd), exploration_share: Number(c.exploration_share), recovery_share: Number(c.recovery_share), overhead_usd_per_post: Number(c.overhead_usd_per_post) }, groups: (groups.data ?? []) as unknown as FbGroup[] }
     },
     async initProject(p, by) {
       await rpc('init_apify_extraction', {
@@ -309,6 +311,11 @@ export function createAccountStore(admin: SupabaseClient): AccountStore {
     },
     async groupHistory() {
       return ((await rpc('fb_group_history')) ?? []) as GroupHistory[]
+    },
+    async performance(days) {
+      const n = (v: unknown) => (v === null || v === undefined ? null : Number(v))
+      const rows = ((await rpc('fb_group_performance', { p_days: days })) ?? []) as GroupPerformance[]
+      return rows.map((r) => ({ ...r, freshness_hours: n(r.freshness_hours), posts_per_day: n(r.posts_per_day), cost_usd: n(r.cost_usd) }))
     },
     async remove(id) {
       await rpc('delete_apify_account', { p_id: id })

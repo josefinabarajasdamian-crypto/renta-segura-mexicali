@@ -162,7 +162,7 @@ export interface SyncStore {
     runStartedAt: string,
     newerThan: string | null,
     groupUrls: string[],
-  ): Promise<{ id: string; kind: 'manual' | 'recovery'; groupKey: string | null } | null>
+  ): Promise<{ id: string; kind: RunKind; groupKey: string | null } | null>
   completeImportRequest(id: string): Promise<void>
   ingest(runId: string, rows: IngestRow[]): Promise<Array<{ dedup_key: string; action: IngestAction }>>
   advanceCheckpoints(runId: string, groups: GroupProgress[]): Promise<void>

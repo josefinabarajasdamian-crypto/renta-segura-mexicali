@@ -89,9 +89,10 @@ export async function POST(req: Request) {
       const taskId = await resolveApifyTaskId(apifyToken, account.taskId)
       const config = buildSyncConfig(taskId, startedAt + TIME_BUDGET_MS + 5_000)
       const center = createControlCenter(supabaseAdmin)
-      // Solo la cuenta activa recupera huecos. El presupuesto y el bloqueo se
-      // revisan en cada lanzamiento (launch.ts).
-      if (!account.isActive || isPreview()) config.recovery = { ...config.recovery, enabled: false }
+      const project = await center.store.project().catch(() => null)
+      // Con el plan diario, los huecos se cubren dentro de su presupuesto. Sin él,
+      // solo la cuenta activa los recupera, revisando todo en cada lanzamiento.
+      if (!account.isActive || isPreview() || project?.config.planner_enabled) config.recovery = { ...config.recovery, enabled: false }
       const launchRun = (input: Record<string, unknown>, requestId: string) => launchRecovery(center.launch, account.id, requestId, input as RunInput)
       const result = await runIncrementalSync(
         {
@@ -115,9 +116,15 @@ export async function POST(req: Request) {
       let budgetAlert: string | null = null
       if (!isPreview()) {
         if (account.isActive || !account.id) {
-          const project = await center.store.project().catch(() => null)
-          const next = project && maxRunCostUsd(projectVolume(project), await center.launch.usdPerPost())
-          budgetAlert = await enforceBudget(account.limits, createApifyControl(apifyToken, taskId), next)
+          if (project?.config.planner_enabled) {
+            // Terminó un lote: si el plan de hoy tiene otro, sale ahora. Si falla, el
+            // reloj lo retoma en la próxima hora.
+            const step = await center.plannerStep().catch(() => null)
+            if (step?.state === 'detenido') budgetAlert = step.detail ?? null
+          } else {
+            const next = project && maxRunCostUsd(projectVolume(project), await center.launch.usdPerPost())
+            budgetAlert = await enforceBudget(account.limits, createApifyControl(apifyToken, taskId), next)
+          }
         } else if (await center.accounts.pauseIfInactive(account.id).catch(() => false)) {
           budgetAlert = `"${account.label}" no es la cuenta activa: su Schedule se pausó`
         }

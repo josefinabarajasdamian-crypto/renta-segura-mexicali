@@ -36,11 +36,6 @@ export function isIntervalHours(v: unknown): v is IntervalHours {
   return typeof v === 'number' && (INTERVAL_HOURS as readonly number[]).includes(v)
 }
 
-export function cronForInterval(hours: IntervalHours, minute = 0): string {
-  const h = hours === 1 ? '*' : hours === 24 ? '0' : `*/${hours}`
-  return `${minute} ${h} * * *`
-}
-
 /** Minutos entre corridas; null si el cron no es uno de los patrones simples. */
 export function intervalMinutesFromCron(cron: string | null | undefined): number | null {
   const m = (cron ?? '').trim().match(/^(\S+) (\S+) \* \* \*$/)
@@ -88,15 +83,6 @@ export interface Volume {
   /** Corridas por ciclo: una por cada máximo distinto. */
   runs: number
   maxPosts: number
-}
-
-/**
- * Costo máximo de 30 días: Apify cobra por publicación, así que el tope es
- * publicaciones por ciclo × ciclos. Lo normal es gastar menos.
- */
-export function maxMonthlyCostUsd(volume: Volume, intervalMinutes: number, usdPerPost: number): number | null {
-  if (volume.maxPosts === 0 || intervalMinutes <= 0) return null
-  return Math.round(((30 * 1440) / intervalMinutes) * volume.maxPosts * usdPerPost * 100) / 100
 }
 
 /** Medido en diciembre de 2026. Solo se usa mientras no haya corridas con costo registrado. */
@@ -195,25 +181,6 @@ export function remainingUsd(budget: BudgetState): number | null {
 }
 
 const usd = (n: number) => `$${n.toFixed(2)}`
-
-/**
- * Advertencia (no bloqueo): las corridas programadas que faltan del ciclo pueden
- * superar lo disponible. Usa el costo MÁXIMO: lo normal es gastar menos.
- */
-export function budgetWarning(o: {
-  volume: Volume | null
-  usdPerPost: number
-  budget: BudgetState
-  intervalMinutes?: number | null
-  now?: number
-}): string | null {
-  const left = remainingUsd(o.budget)
-  const perRun = maxRunCostUsd(o.volume, o.usdPerPost)
-  if (left === null || perRun === null || !o.intervalMinutes || !o.budget.usage?.cycleEnd) return null
-  const runs = Math.ceil((Date.parse(o.budget.usage.cycleEnd) - (o.now ?? Date.now())) / (o.intervalMinutes * 60_000))
-  if (!(runs > 0) || perRun * runs <= left) return null
-  return `Hasta que se renueve el ciclo faltan ${runs} corridas, que pueden costar hasta ${usd(perRun * runs)}. Te quedan ${usd(left)}: alcanza para unas ${Math.floor(left / perRun)}.`
-}
 
 // ---- API de Apify -------------------------------------------------------
 
@@ -380,8 +347,7 @@ export function createApifyControl(token: string, taskId: string, opts: { fetchI
  * Control estricto de todo lo que gasta. Bloquea, sin posibilidad de confirmar,
  * si se llegó al tope, si el consumo no se puede verificar o si el costo máximo
  * no cabe entero en lo que queda, descontando lo comprometido en corridas que
- * aún no aparecen en el consumo. En un horario, además, pide confirmación si las
- * corridas del resto del ciclo podrían no caber.
+ * aún no aparecen en el consumo.
  */
 export async function assertBudget(o: {
   limits: Limits
@@ -390,12 +356,11 @@ export async function assertBudget(o: {
   usdPerPost: number
   /** Costo máximo de corridas lanzadas que siguen en curso. */
   committedUsd: number
-  /** Solo para un horario. */
-  schedule?: { intervalMinutes: number | null; confirmed: boolean }
-}): Promise<{ leftUsd: number }> {
+}): Promise<{ leftUsd: number; cycleEnd: string | null }> {
   const budget = evaluateBudget(o.limits, await o.control.monthlyUsage().catch(() => null))
   const blocked = launchBlockReason(o.limits, budget)
-  if (blocked) throw new ControlError(blocked, 409, undefined, 'launch_blocked')
+  // 'unverified' es pasajero: el planificador lo reintenta. Un tope alcanzado, no.
+  if (blocked) throw new ControlError(blocked, 409, undefined, budget.status === 'desconocido' ? 'unverified' : 'launch_blocked')
   const left = (remainingUsd(budget) ?? 0) - o.committedUsd
   const max = maxRunCostUsd(o.volume, o.usdPerPost) ?? 0
   if (max > left) {
@@ -407,11 +372,7 @@ export async function assertBudget(o: {
       'launch_blocked',
     )
   }
-  if (o.schedule && !o.schedule.confirmed) {
-    const warning = budgetWarning({ volume: o.volume, usdPerPost: o.usdPerPost, budget, intervalMinutes: o.schedule.intervalMinutes })
-    if (warning) throw new ControlError(warning, 409, undefined, 'budget_warning')
-  }
-  return { leftUsd: left }
+  return { leftUsd: left, cycleEnd: budget.usage?.cycleEnd ?? null }
 }
 
 /**

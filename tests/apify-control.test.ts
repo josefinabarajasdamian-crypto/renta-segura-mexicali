@@ -2,8 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  budgetWarning, createApifyControl, cronForInterval, enforceBudget, evaluateBudget,
-  INTERVAL_HOURS, intervalMinutesFromCron, isResultsLimit, launchBlockReason, maxMonthlyCostUsd, usdPerPostFrom, windowMinutesForInterval,
+  createApifyControl, enforceBudget, evaluateBudget,
+  intervalMinutesFromCron, isResultsLimit, launchBlockReason, usdPerPostFrom, windowMinutesForInterval, INTERVAL_HOURS,
 } from '../lib/apify-sync/control.ts'
 import { limitsFromEnv } from '../lib/apify-sync/accounts.ts'
 import { gapWarningMs } from '../lib/sync-gap.ts'
@@ -37,8 +37,8 @@ function fakeApify(o: { schedules?: Schedule[]; window?: string | null; used?: n
   return { control: createApifyControl('tok', 'task', { fetchImpl }), schedules, input, writes, methods }
 }
 
-test('cron ↔ intervalo: ida y vuelta para todas las frecuencias; patrones raros → null', () => {
-  for (const h of INTERVAL_HOURS) assert.equal(intervalMinutesFromCron(cronForInterval(h, 7)), h * 60)
+test('cron → intervalo; patrones raros → null', () => {
+  for (const [c, m] of [['7 * * * *', 60], ['7 */8 * * *', 480], ['0 0 * * *', 1440]] as const) assert.equal(intervalMinutesFromCron(c), m)
   assert.equal(intervalMinutesFromCron('*/15 * * * *'), 15)
   for (const c of ['*/7 * * * *', '0 */5 * * *', '0 9 * * 1', '0 9,18 * * *', '', null]) assert.equal(intervalMinutesFromCron(c), null)
 })
@@ -100,17 +100,6 @@ test('presupuesto: sin consumo verificado siempre bloquea; manda el menor de los
   assert.match(launchBlockReason(off, evaluateBudget(off, null)) ?? '', /pausados/)
 })
 
-const VOLUME = { groups: 2, runs: 1, maxPosts: 18 }
-
-test('advertencia: las corridas programadas hasta la renovación', () => {
-  const four = limitsFromEnv({ APIFY_MONTHLY_BUDGET_USD: '4' })
-  const now = Date.parse('2026-12-28T00:00:00Z')
-  const plan = (intervalMinutes: number) =>
-    budgetWarning({ volume: VOLUME, usdPerPost: 0.007, budget: evaluateBudget(four, usage(0, 5, '2027-01-27T00:00:00Z')), intervalMinutes, now })
-  assert.equal(plan(1440), null) // 30 × $0.126 = $3.78
-  assert.match(plan(720) ?? '', /60 corridas.*\$7\.56.*unas 31/)
-})
-
 test('corte automático: apagado por defecto, pausa solo al llegar al tope', async () => {
   const run = async (env: Record<string, string>, used: number) => {
     const a = fakeApify({ used })
@@ -147,14 +136,12 @@ test('publicaciones por grupo: solo enteros de 1 a 100', () => {
   for (const v of [0, -1, 101, 2.5, '9', null, undefined, NaN]) assert.ok(!isResultsLimit(v))
 })
 
-test('costo: datos reales de diciembre → $0.007 por publicación; 9 por grupo al día cabe en $4', () => {
+test('costo: datos reales de diciembre → $0.007 por publicación', () => {
   const extracted = [21, 32, 33, 34, 35, 41, 40, 33, 31, 34]
   const runs = extracted.map((n) => ({ posts_extracted: n, cost_usd: 0.2346 as number | null }))
   // Una corrida sin costo conocido no debe diluir el promedio.
   runs.push({ posts_extracted: 500, cost_usd: null })
   const perPost = usdPerPostFrom(runs)
   assert.equal(perPost.toFixed(4), '0.0070')
-  assert.equal(maxMonthlyCostUsd(VOLUME, 1440, perPost), 3.79)
-  assert.equal(maxMonthlyCostUsd({ groups: 0, runs: 0, maxPosts: 0 }, 1440, perPost), null)
   assert.equal(usdPerPostFrom([]), 0.007)
 })
