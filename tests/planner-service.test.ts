@@ -206,3 +206,10 @@ test('ciclo completo: cada corrida cuesta su máximo y aun así nunca se rebasa 
   assert.ok(perDay.every((n) => n > 0), 'hay extracción todos los días')
   assert.ok(w.apify[TOKEN_O].used > 3.4, `aprovecha el crédito: ${w.apify[TOKEN_O].used}`)
 })
+
+test('lo autorizado a corridas en curso se descuenta antes de planear', async () => {
+  const w = await ready()
+  await w.manual() // autoriza hasta $0.17 y sigue en curso
+  await w.step()
+  assert.equal(w.plans[0].budget.leftUsd.toFixed(2), (4 - (w.requests[0].max as number)).toFixed(2))
+})
