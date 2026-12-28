@@ -1,0 +1,205 @@
+// Apify simulado con sus reglas documentadas, y un almacén en memoria con el
+// mismo contrato que Supabase (bloqueo con caducidad y cambio de cuenta con cerco).
+import assert from 'node:assert/strict'
+import { createAccountService } from '../../lib/apify-sync/account-service.ts'
+import { AccountStoreError, loadAccount, type AccountRow, type AccountStore, type Secrets } from '../../lib/apify-sync/accounts.ts'
+import { launchManual, launchRecovery, type LaunchRequests } from '../../lib/apify-sync/launch.ts'
+import { OPS_LOCK } from '../../lib/apify-sync/ops-lock.ts'
+import type { FbGroup, Project } from '../../lib/apify-sync/project.ts'
+
+export const O = 'id-original'
+export const TOKEN_O = 'tok_original_0000000000000'
+export const TOKEN_B = 'tok_negocio_00000000000000'
+export const TOKEN_C = 'tok_tercera_00000000000000'
+export const ENV = { APIFY_TOKEN: TOKEN_O, APIFY_TASK_ID: 'taskO', APIFY_WEBHOOK_SECRET: 'secO', APIFY_MONTHLY_BUDGET_USD: '4', APIFY_BUDGET_AUTOPAUSE: '1' }
+export const G1 = 'https://www.facebook.com/groups/rentas'
+export const G2 = 'https://www.facebook.com/groups/1529634007310057'
+
+type Json = Record<string, any>
+export interface World {
+  user: string
+  used: number
+  limit: number
+  tasks: Json[]
+  webhooks: Json[]
+  schedules: Json[]
+  runs: Json[]
+}
+/** Fallo inyectado: código HTTP, 'antes' (corte sin ejecutar) o 'despues' (se ejecuta y se corta). */
+export type Fault = number | 'antes' | 'despues' | undefined
+
+/** Esquema real de apify/facebook-groups-scraper (build 0.0.425, 28/12/2026). */
+export const SCHEMA = {
+  required: ['startUrls'],
+  properties: {
+    startUrls: { type: 'array' },
+    resultsLimit: { type: 'integer', minimum: 1 },
+    viewOption: { type: 'string', enum: ['CHRONOLOGICAL', 'RECENT_ACTIVITY', 'TOP_POSTS', 'CHRONOLOGICAL_LISTINGS'] },
+    onlyPostsNewerThan: { type: 'string', pattern: '^(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])(T[0-2]\\d:[0-5]\\d(:[0-5]\\d)?(\\.\\d+)?Z?)?$|^(\\d+) (minute|hour|day|week|month|year)s?$' },
+  },
+}
+
+export const empty = (user: string): World => ({ user, used: 0, limit: 5, tasks: [], webhooks: [], schedules: [], runs: [] })
+
+export function setup(o: { fault?: (user: string, method: string, path: string) => Fault; init?: boolean } = {}) {
+  const apify: Record<string, World> = {
+    [TOKEN_O]: {
+      ...empty('userO'),
+      used: 5,
+      tasks: [{ id: 'taskO', name: 'original', actId: 'actor1', options: { build: 'latest', memoryMbytes: 4096 }, input: { startUrls: [{ url: `${G1}/?ref=share` }, { url: G2 }], resultsLimit: 9, onlyPostsNewerThan: '1500 minutes', viewOption: 'CHRONOLOGICAL', cookies: 'no-debe-copiarse' } }],
+      webhooks: [{ id: 'whO', requestUrl: 'https://renta/api/webhooks/apify', condition: { actorId: 'actor1' }, eventTypes: ['ACTOR.RUN.SUCCEEDED'] }],
+      schedules: [{ id: 'schO', name: 'diario', isEnabled: true, cronExpression: '0 0 * * *', timezone: 'America/Tijuana', actions: [{ type: 'RUN_ACTOR_TASK', actorTaskId: 'taskO' }] }],
+    },
+    [TOKEN_B]: empty('userB'),
+    [TOKEN_C]: empty('userC'),
+  }
+  const actor: Json = { id: 'actor1', isPublic: true, actorPermissionLevel: 'LIMITED_PERMISSIONS' }
+  const ctl = { fault: o.fault, seq: 0 }
+  const log: string[] = []
+
+  const fetchImpl = async (url: string, init: RequestInit = {}) => {
+    const token = String((init.headers as Json).Authorization).replace('Bearer ', '')
+    assert.ok(!url.includes('tok_'), 'el token nunca va en la URL')
+    const path = url.replace('https://api.apify.com/v2', '').split('?')[0]
+    const method = init.method ?? 'GET'
+    const w = apify[token]
+    await new Promise((r) => setTimeout(r, 0))
+    if (!w) return new Response('{}', { status: 401 })
+    const fault = ctl.fault?.(w.user, method, path)
+    if (fault === 'antes') throw new TypeError('fetch failed')
+    if (typeof fault === 'number') return new Response('{}', { status: fault })
+    const res = respond(w, method, path, url, init.body ? JSON.parse(String(init.body)) : undefined)
+    if (fault === 'despues') throw new TypeError('conexión cortada')
+    return res
+  }
+
+  function respond(w: World, method: string, path: string, url: string, body: Json | undefined): Response {
+    const data = (d: unknown, status = 200) => Response.json({ data: d }, { status })
+    const bad = (status: number, type: string) => Response.json({ error: { type, message: 'texto de Apify' } }, { status })
+    const hasTask = (id: string) => w.tasks.some((t) => t.id === id)
+    if (path === '/users/me') return data({ id: w.user, username: `nombre-${w.user}` })
+    if (path === '/users/me/limits')
+      return data({ monthlyUsageCycle: { startAt: '2026-12-28T00:00:00Z', endAt: new Date(Date.now() + 5 * 86_400_000).toISOString() }, limits: { maxMonthlyUsageUsd: w.limit }, current: { monthlyUsageUsd: w.used } })
+    if (path === '/acts/actor1') return data(actor)
+    if (path === '/acts/actor1/builds/default') return data({ inputSchema: JSON.stringify(SCHEMA) })
+    if (path === '/actors/actor1/validate-input') return body?.startUrls?.length ? Response.json({ valid: true }) : bad(400, 'invalid-input')
+    if (method !== 'GET') log.push(`${w.user} ${method} ${path}${body?.isEnabled === undefined ? '' : ` enabled=${body.isEnabled}`}`)
+    const runs = path.match(/^\/actor-tasks\/([^/]+)\/runs$/)
+    if (runs) {
+      if (method === 'GET') return data({ items: [...w.runs].reverse() })
+      if (!hasTask(runs[1])) return bad(404, 'record-not-found')
+      const run = { id: `run${++ctl.seq}`, startedAt: new Date().toISOString(), meta: { origin: 'API' }, input: body, cap: Number(new URL(url).searchParams.get('maxTotalChargeUsd')) }
+      w.runs.push(run)
+      return data(run, 201)
+    }
+    for (const [name, items] of [['actor-tasks', w.tasks], ['webhooks', w.webhooks], ['schedules', w.schedules]] as const) {
+      if (path === `/${name}` && method === 'GET') return data({ items })
+      if (path === `/${name}` && method === 'POST') {
+        const b = body as Json
+        if (name === 'actor-tasks' && b.actId !== 'actor1') return bad(404, 'record-not-found')
+        if (name === 'webhooks' && !(b.eventTypes?.length && b.requestUrl && hasTask(b.condition?.actorTaskId))) return bad(400, 'invalid-input')
+        if (name === 'schedules' && !(b.name && b.cronExpression && b.actions?.every((a: Json) => a.type === 'RUN_ACTOR_TASK' && hasTask(a.actorTaskId)))) return bad(400, 'invalid-input')
+        if (b.name && items.some((x) => x.name === b.name)) return bad(409, 'actor-name-not-unique')
+        const item = { id: `${name}-${w.user}-${++ctl.seq}`, ...structuredClone(b) }
+        items.push(item)
+        return data(item, 201)
+      }
+      const item = items.find((x) => path === `/${name}/${x.id}` || path === `/${name}/${x.id}/input`)
+      if (item && path.endsWith('/input')) return Response.json(Object.assign(item.input, structuredClone(body)))
+      if (item) return data(Object.assign(item, structuredClone(body)))
+    }
+    return bad(404, 'record-not-found')
+  }
+
+  // ---- Almacén ----
+  const blank = {
+    token_secret_id: null, task_id: null, apify_user_id: null, apify_username: null, authorization_confirmed_at: null, authorization_confirmed_by: null,
+    authorization_ref: null, limits_managed: false, monthly_budget_usd: null, auto_pause: false, last_checked_at: null, last_check_ok: null, last_check_detail: null,
+    usage_usd: null, usage_limit_usd: null, cycle_start: null, cycle_end: null, setup_status: 'ready' as const, setup_step: null, setup_error: null, setup_attempts: 0,
+    setup_updated_at: null, synced_version: null,
+  }
+  const rows: AccountRow[] = [{ ...blank, id: O, label: 'Cuenta principal', is_original: true, is_active: true }]
+  const vault = new Map<string, Secrets>()
+  const db: { project: Project | null; deleted: Map<string, FbGroup>; initial: unknown; steps: string[] } = { project: null, deleted: new Map(), initial: null, steps: [] }
+  const locks = new Map<string, { holder: string; expires: number }>()
+  const get = (id: string) => rows.find((r) => r.id === id) as AccountRow
+  const bump = () => db.project && (db.project.config.version += 1)
+  const store: AccountStore = {
+    list: async () => rows.map((r) => ({ ...r })),
+    secrets: async (id) => vault.get(id) ?? null,
+    create: async (a) => {
+      if (rows.some((r) => r.label === a.label || r.apify_user_id === a.userId)) throw new AccountStoreError('x', { code: '23505' })
+      const id = `id-${a.userId}`
+      rows.push({ ...blank, id, label: a.label, is_original: false, is_active: false, token_secret_id: 's', task_id: a.taskId, apify_user_id: a.userId, apify_username: a.username, limits_managed: true, monthly_budget_usd: a.budgetUsd, auto_pause: a.autoPause, authorization_confirmed_at: 'hoy', authorization_confirmed_by: a.authorizedBy, authorization_ref: a.authorizationRef, setup_status: 'pending' })
+      vault.set(id, { token: a.token, webhookSecret: a.webhookSecret })
+      return id
+    },
+    setToken: async (id, v) => {
+      vault.set(id, { token: v.token, webhookSecret: v.webhookSecret ?? vault.get(id)?.webhookSecret ?? '' })
+      Object.assign(get(id), { token_secret_id: 's', apify_user_id: v.userId, ...(v.taskId ? { task_id: v.taskId } : {}) })
+    },
+    update: async (id, patch) => {
+      if (patch.setup_step) db.steps.push(patch.setup_step)
+      Object.assign(get(id), patch)
+    },
+    activate: async (id, from, lock) => {
+      const held = locks.get(lock.name)
+      if (held?.holder !== lock.holder || held.expires < Date.now()) throw new AccountStoreError('x', { code: '55P03' })
+      if ((rows.find((r) => r.is_active)?.id ?? null) !== from) throw new AccountStoreError('x', { code: '40001' })
+      rows.forEach((r) => (r.is_active = r.id === id))
+    },
+    remove: async (id) => void (rows.splice(rows.indexOf(get(id)), 1), vault.delete(id)),
+    history: async () => [],
+    acquireLock: async (name, holder, ttl) => {
+      const held = locks.get(name)
+      if (held && held.holder !== holder && held.expires > Date.now()) return false
+      locks.set(name, { holder, expires: Date.now() + ttl * 1000 })
+      return true
+    },
+    releaseLock: async (name, holder) => void (locks.get(name)?.holder === holder && locks.delete(name)),
+    project: async () => structuredClone(db.project),
+    initProject: async (p) => {
+      if (db.project) return
+      db.initial = p.initialState
+      db.project = { config: { ...structuredClone(p.config), version: 1 }, groups: p.groups.map((g) => ({ group_key: g.key, url: g.url, name: null, status: 'active', results_limit: null })) }
+    },
+    updateConfig: async (patch) => void (Object.assign((db.project as Project).config, structuredClone(patch)), bump()),
+    putGroup: async (g) => {
+      const p = db.project as Project
+      p.groups = [...p.groups.filter((x) => x.group_key !== g.key), { group_key: g.key, url: g.url, name: g.name, status: 'active', results_limit: g.resultsLimit }]
+      bump()
+    },
+    updateGroup: async (key, { deleted_at, ...patch }) => {
+      const p = db.project as Project
+      if (deleted_at) p.groups = p.groups.filter((x) => x.group_key !== key)
+      else Object.assign(p.groups.find((x) => x.group_key === key) as FbGroup, patch)
+      bump()
+    },
+    groupHistory: async () => [],
+  }
+  const service = createAccountService({ store, env: ENV, baseUrl: 'https://renta/', newSecret: () => 'secreto-nuevo', fetchImpl, usdPerPost: async () => 0.007 })
+  const connect = (token = TOKEN_B, over: Json = {}) => service.connect({ token, authorized: true, ...over }, 'op@x.com')
+
+  // ---- Lanzamientos ----
+  const requests: Array<{ id: string; kind: string; accountId: string | null; status: string; runId?: string; input: Json; done?: boolean }> = []
+  const launchRequests: LaunchRequests = {
+    create: async (r) => {
+      requests.push({ id: `req${requests.length + 1}`, kind: r.kind, accountId: r.accountId, status: 'launching', input: r.input })
+      return `req${requests.length}`
+    },
+    link: async (id, runId) => void Object.assign(requests.find((r) => r.id === id) as object, { status: 'linked', runId }),
+    fail: async (id) => void Object.assign(requests.find((r) => r.id === id) as object, { status: 'failed' }),
+    manualInProgress: async () => requests.some((r) => r.kind === 'manual' && r.status !== 'failed' && !r.done),
+  }
+  const deps = {
+    lock: store, activeAccount: () => loadAccount(store, 'active', ENV), resolveTaskId: async (a: { taskId: string }) => a.taskId, requests: launchRequests,
+    usdPerPost: async () => 0.007, fetchImpl, project: () => service.project(), assertDeliverable: service.assertDeliverable,
+  }
+  return {
+    apify, actor, ctl, log, rows, vault, db, locks, store, service, connect, get, requests,
+    manual: (over: { from?: string; confirm?: boolean } = {}) => launchManual(deps, { confirm: false, ...over }),
+    recover: (accountId: string, limit = 60) => launchRecovery(deps, accountId, { startUrls: [{ url: G1 }], resultsLimit: limit, onlyPostsNewerThan: '2026-12-27' }),
+    enabled: (token: string) => apify[token].schedules.map((s) => s.isEnabled),
+    holdLock: (ms: number) => locks.set(OPS_LOCK, { holder: 'otro', expires: Date.now() + ms }),
+  }
+}

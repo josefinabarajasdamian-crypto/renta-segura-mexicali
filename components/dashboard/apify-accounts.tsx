@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, type FormEvent } from 'react'
-import { CircleCheck, Loader2, Pause, Pencil, Play, PlugZap, Plus, Trash2, TriangleAlert, Wrench } from 'lucide-react'
+import { CircleCheck, Loader2, Pause, Pencil, Play, PlugZap, Plus, Trash2, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ApiError, postWithBudgetConfirm } from '@/lib/client-fetch'
 import type { AccountView } from '@/lib/apify-sync/account-service'
@@ -70,9 +70,8 @@ interface FormProps {
   onCancel: () => void
 }
 
-/** Alta: nombre, token y autorización. Lo demás lo resuelve el servidor. */
+/** Alta: token y autorización. El nombre y todo lo demás los obtiene el servidor. */
 function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps & { defaultBudget: number }) {
-  const [label, setLabel] = useState('')
   const [token, setToken] = useState('')
   const [authorized, setAuthorized] = useState(false)
   /** null = usar el predeterminado. */
@@ -81,20 +80,15 @@ function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps &
   function submit(e: FormEvent) {
     e.preventDefault()
     const budgetUsd = budget === null ? {} : { budgetUsd: budget.trim() === '' ? null : Number(budget) }
-    onSubmit({ action: 'create', label, token, authorized, ...budgetUsd })
+    onSubmit({ action: 'connect', token, authorized, ...budgetUsd })
   }
 
   return (
     <form onSubmit={submit} className="space-y-3 rounded-xl border border-primary/30 bg-primary/5 p-3" autoComplete="off">
       <p className="text-sm font-semibold text-foreground">Agregar cuenta de Apify</p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Nombre de la cuenta">
-          <input required maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Ej. Cuenta del negocio" className={inputClass} />
-        </Field>
-        <Field label="Token de Apify" hint="En Apify: Settings → API & Integrations. Se guarda cifrado y no se vuelve a mostrar.">
-          <TokenInput required value={token} onChange={setToken} />
-        </Field>
-      </div>
+      <Field label="Token de Apify" hint="En Apify: Settings → API & Integrations. Se guarda cifrado y no se vuelve a mostrar.">
+        <TokenInput required value={token} onChange={setToken} />
+      </Field>
       <div className="space-y-2 rounded-lg bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200">
         <label className="flex items-start gap-2 font-medium">
           <input required type="checkbox" checked={authorized} onChange={(e) => setAuthorized(e.target.checked)} className="mt-0.5 size-4 shrink-0" />
@@ -110,8 +104,8 @@ function NewAccountForm({ defaultBudget, busy, onSubmit, onCancel }: FormProps &
       </div>
       {budget === null ? (
         <p className="text-muted-foreground">
-          Se preparan solos los grupos, el horario, los límites y el webhook, copiados del proyecto. Presupuesto: hasta {usd(defaultBudget)} por ciclo, con
-          corte automático.{' '}
+          Se preparan solos los grupos, el horario, los límites y el webhook, con la configuración del proyecto. Presupuesto: hasta {usd(defaultBudget)} por
+          ciclo, con corte automático.{' '}
           <button type="button" className="font-semibold text-primary underline" onClick={() => setBudget(String(defaultBudget))}>
             Cambiar
           </button>
@@ -401,23 +395,6 @@ export function ApifyAccounts({
                       <Button size="sm" variant="outline" disabled={locked} onClick={() => send(a.id, { action: 'pause', id: a.id })}>
                         <Pause className="size-3.5" />
                         Pausar
-                      </Button>
-                    )}
-                    {!a.isOriginal && a.connection.ok === false && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={locked}
-                        onClick={() =>
-                          send(
-                            a.id,
-                            { action: 'prepare', id: a.id },
-                            `¿Crear en "${a.label}" lo que falte (Task, webhook y Schedule en pausa)? No lanza ninguna extracción.`,
-                          )
-                        }
-                      >
-                        <Wrench className="size-3.5" />
-                        Preparar
                       </Button>
                     )}
                     <Button size="sm" variant="outline" disabled={locked} onClick={() => setForm({ mode: 'edit', id: a.id })}>

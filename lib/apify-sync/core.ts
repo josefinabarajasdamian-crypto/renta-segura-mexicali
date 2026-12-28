@@ -143,6 +143,16 @@ export interface RunStats {
   alerts: string[]
   error_messages: string[]
   duration_ms: number
+  /** Qué trajo la corrida por grupo (historial individual). */
+  group_stats: GroupRunStats[]
+}
+
+export interface GroupRunStats {
+  group_key: string
+  extracted: number
+  new: number
+  updated: number
+  truncated: boolean
 }
 
 export interface SyncStore {
@@ -186,14 +196,19 @@ export interface ApifyRunInfo {
   actorTaskId: string | null
   defaultDatasetId: string | null
   startedAt: string | null
+  /** Se detuvo por su tope de costo: puede haber publicaciones que no trajo. */
+  chargeLimitReached?: boolean
 }
 
 export interface ApifySource {
   getRun(runId: string): Promise<ApifyRunInfo>
   getDatasetItems(datasetId: string): Promise<ScrapedPost[]>
   getRunInput(runId: string): Promise<RunInput>
-  /** Lanza la Task con un input que sobreescribe el configurado. */
-  launchRun(input: Record<string, unknown>): Promise<{ id: string }>
+  /**
+   * Lanza la Task con un input que sobreescribe el configurado. `unknown`: Apify
+   * no contestó y no se sabe si arrancó. Nunca se reintenta: se pagaría dos veces.
+   */
+  launchRun(input: Record<string, unknown>): Promise<{ id: string } | { unknown: true }>
 }
 
 export type ProcessOutcome =
@@ -593,6 +608,7 @@ function emptyStats(): RunStats {
     alerts: [],
     error_messages: [],
     duration_ms: 0,
+    group_stats: [],
   }
 }
 
@@ -673,9 +689,11 @@ export async function runIncrementalSync(
     // a la cola deduplicada. Una extracción manual solo etiqueta su lote.
     const batchId = request?.kind === 'manual' ? request.id : null
     const rows = items.map((p) => toIngestRow(p, batchId))
+    const actions = new Map<string, IngestAction>()
     for (const part of chunk(rows, config.ingestChunkSize)) {
       const results = await withRetry(() => store.ingest(runId, part))
       for (const r of results) {
+        actions.set(r.dedup_key, r.action)
         if (r.action === 'new') stats.posts_new++
         else if (r.action === 'updated') stats.posts_updated++
         else stats.posts_duplicate++
@@ -685,7 +703,14 @@ export async function runIncrementalSync(
     stats.posts_duplicate += Math.max(rows.length - (stats.posts_new + stats.posts_updated + stats.posts_duplicate), 0)
 
     const groups = computeGroupProgress(rows, runInput, runStartedAt, request?.kind === 'recovery', config.resultsLimitScope)
+    // Detenida por costo aunque diga SUCCEEDED: no se puede dar nada por cubierto.
+    if (run.chargeLimitReached) for (const g of groups) g.truncated = true
     stats.groups_processed = groups.length
+    stats.group_stats = groups.map((g) => {
+      const own = rows.filter((r) => r.group_key === g.group_key)
+      const count = (action: IngestAction) => new Set(own.filter((r) => actions.get(r.dedup_key) === action).map((r) => r.dedup_key)).size
+      return { group_key: g.group_key, extracted: own.length, new: count('new'), updated: count('updated'), truncated: g.truncated }
+    })
     stats.truncated_groups = groups.filter((g) => g.truncated).length
 
     if (run.status === TERMINAL_OK) {
@@ -806,8 +831,9 @@ async function planRecoveries(deps: SyncDeps, config: SyncConfig, stats: RunStat
     }
     const requestId = await store.createLaunchRequest('recovery', c.group_key, runInput)
     try {
-      const launched = await withRetry(() => apify.launchRun(runInput), { attempts: 2 })
-      await store.linkLaunchRequest(requestId, launched.id)
+      const launched = await apify.launchRun(runInput)
+      if ('id' in launched) await store.linkLaunchRequest(requestId, launched.id)
+      else stats.alerts.push(`${c.group_key}: Apify no contestó al lanzar la recuperación; no se repite hasta saber si arrancó`)
       stats.recovery_launched++
       slots--
     } catch (err) {

@@ -3,14 +3,14 @@
 import { useState } from 'react'
 import { Loader2, Pause, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ApiError, apiFetchJson } from '@/lib/client-fetch'
+import { ApiError, postWithBudgetConfirm } from '@/lib/client-fetch'
 import {
   INTERVAL_HOURS,
   isIntervalHours,
   maxMonthlyCostUsd,
   RESULTS_LIMITS,
   type BudgetState,
-  type TaskVolume,
+  type Volume,
 } from '@/lib/apify-sync/control'
 
 export interface ExtractionControlState {
@@ -25,7 +25,10 @@ export interface ExtractionControlState {
     account: string
     accountReady: boolean
     budget: BudgetState
-    volume: TaskVolume | null
+    volume: Volume | null
+    defaultLimit: number | null
+    /** Grupos activos que usan el máximo general. */
+    defaultGroups: number
     usdPerPost: number
     maxRunCostUsd: number | null
     remainingUsd: number | null
@@ -48,13 +51,8 @@ export function ExtractionControls({
     setBusy(true)
     setNotice(null)
     try {
-      const res = await apiFetchJson<{ message?: string }>('/api/apify/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        timeoutMs: 30_000,
-      })
-      setNotice({ ok: true, text: res.message ?? 'Listo' })
+      const res = await postWithBudgetConfirm<{ ok?: boolean; message?: string }>('/api/apify/control', body, (w) => window.confirm(w), 60_000)
+      setNotice({ ok: res?.ok !== false, text: res ? (res.message ?? 'Listo') : 'Sin cambios.' })
     } catch (err) {
       setNotice({ ok: false, text: err instanceof ApiError ? err.message : 'No se pudo completar la operación' })
     } finally {
@@ -66,11 +64,12 @@ export function ExtractionControls({
 
   const hours = schedule?.intervalMinutes ? schedule.intervalMinutes / 60 : null
   const { volume, usdPerPost } = control
-  const cost = (limit: number | null, minutes: number | null) => {
-    const usd = volume && minutes ? maxMonthlyCostUsd({ ...volume, resultsLimit: limit }, minutes, usdPerPost) : null
+  const limit = control.defaultLimit
+  const cost = (next: number | null, minutes: number | null) => {
+    const maxPosts = volume ? volume.maxPosts + control.defaultGroups * ((next ?? 0) - (limit ?? 0)) : 0
+    const usd = volume && minutes ? maxMonthlyCostUsd({ ...volume, maxPosts }, minutes, usdPerPost) : null
     return usd === null ? '' : ` (hasta $${usd.toFixed(2)}/mes)`
   }
-  const limit = volume?.resultsLimit ?? null
   const limits = [...new Set([...RESULTS_LIMITS, ...(limit === null ? [] : [limit])])].sort((a, b) => a - b)
   const disabled = busy || !control.writable || !schedule || schedule.count === 0
 

@@ -3,6 +3,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
 import type { ApifyRunUsage } from './cost'
+import type { LaunchRequests } from './launch'
 import { usdPerPostFrom } from './control'
 import {
   NonRetryableError,
@@ -30,14 +31,10 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
   return {
     async beginRun(apifyRunId, eventType) {
       const { data, error } = await admin
-        .rpc('begin_apify_sync_run', { p_apify_run_id: apifyRunId, p_event_type: eventType })
+        .rpc('begin_apify_sync_run', { p_apify_run_id: apifyRunId, p_event_type: eventType, ...(accountId ? { p_account_id: accountId } : {}) })
         .single()
       if (error || !data) fail('begin_apify_sync_run', error)
       const row = data as { run_id: string; proceed: boolean; reason: string }
-      if (accountId) {
-        const { error: tagError } = await admin.from('apify_sync_runs').update({ account_id: accountId }).eq('id', row.run_id)
-        if (tagError) fail('apify_sync_runs (cuenta)', tagError)
-      }
       return { runId: row.run_id, proceed: row.proceed, reason: row.reason }
     },
 
@@ -47,6 +44,7 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
         p_run_started_at: runStartedAt,
         p_newer_than: newerThan,
         p_group_urls: groupUrls,
+        ...(accountId ? { p_account_id: accountId } : {}),
       })
       if (error) fail('resolve_import_request', error)
       const row = (data as Array<{ id: string; kind: 'manual' | 'recovery'; group_key: string | null }> | null)?.[0]
@@ -156,17 +154,21 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
     },
 
     async listRecoveryCandidates(): Promise<RecoveryCandidate[]> {
-      const [{ data, error }, active] = await Promise.all([
+      const [{ data, error }, active, wanted] = await Promise.all([
         admin
           .from('fb_group_checkpoints')
           .select('group_key, group_url, recovery_from, recovery_attempts')
           .eq('needs_recovery', true)
           .eq('recovery_blocked', false),
         activeRecoveries(admin),
+        accountId ? admin.from('fb_groups').select('group_key').eq('status', 'active').is('deleted_at', null) : null,
       ])
+      if (wanted?.error) fail('fb_groups (activos)', wanted.error)
+      // Un grupo en pausa o eliminado no se recupera: sería gastar en lo que ya no se quiere.
+      const keep = wanted?.data ? new Set(wanted.data.map((g) => g.group_key as string)) : null
       if (error) fail('fb_group_checkpoints (recuperación)', error)
       const busy = new Set(active.map((r) => r.group_key))
-      return ((data ?? []) as RecoveryCandidate[]).filter((c) => !busy.has(c.group_key))
+      return ((data ?? []) as RecoveryCandidate[]).filter((c) => !busy.has(c.group_key) && (!keep || keep.has(c.group_key)))
     },
 
     async recoveryUsage(sinceIso) {
@@ -187,7 +189,7 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
     async createLaunchRequest(kind, groupKey, input) {
       const { data, error } = await admin
         .from('import_requests')
-        .insert({ kind, status: 'launching', group_key: groupKey, requested_input: input })
+        .insert({ kind, status: 'launching', group_key: groupKey, requested_input: input, ...(accountId ? { account_id: accountId } : {}) })
         .select('id')
         .single()
       if (error || !data) fail('import_requests (crear)', error)
@@ -226,11 +228,12 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
       return ((data ?? []) as Array<{ apify_run_id: string }>).map((r) => r.apify_run_id)
     },
 
-    async finishRun(runId, stats: RunStats) {
+    async finishRun(runId, { group_stats, ...stats }: RunStats) {
       const { error } = await admin
         .from('apify_sync_runs')
         .update({
           ...stats,
+          ...(accountId ? { group_stats } : {}),
           error_messages: stats.error_messages.slice(0, 20),
           finished_at: new Date().toISOString(),
         })
@@ -285,6 +288,35 @@ async function apifyFetch(path: string, token: string, timeoutMs = 15_000, init:
 // APIFY_TASK_ID puede venir como "usuario~nombre"; actorTaskId de una
 // corrida es el ID real. Se resuelve una vez por instancia.
 const taskIdCache = new Map<string, string>()
+/** Solicitudes de extracción, cada una con su cuenta. */
+export function createLaunchRequests(admin: SupabaseClient): LaunchRequests {
+  return {
+    async create(r) {
+      const { data, error } = await admin
+        .from('import_requests')
+        .insert({ kind: r.kind, status: 'launching', from_date: r.from ?? null, to_date: r.to ?? null, requested_input: r.input, ...(r.accountId ? { account_id: r.accountId } : {}) })
+        .select('id')
+        .single()
+      if (error || !data) fail('import_requests (crear)', error)
+      return (data as { id: string }).id
+    },
+    link: (id, runId) => createSupabaseSyncStore(admin).linkLaunchRequest(id, runId),
+    fail: (id) => createSupabaseSyncStore(admin).failLaunchRequest(id),
+    async manualInProgress() {
+      const { count, error } = await admin
+        .from('import_requests')
+        .select('id', { count: 'exact' })
+        .eq('kind', 'manual')
+        .in('status', ['launching', 'linked'])
+        .is('completed_at', null)
+        .gte('created_at', new Date(Date.now() - 10 * 60_000).toISOString())
+        .limit(0)
+      if (error) fail('import_requests (en curso)', error)
+      return (count ?? 0) > 0
+    },
+  }
+}
+
 export async function resolveApifyTaskId(token: string, taskIdOrName: string): Promise<string> {
   if (!taskIdOrName.includes('~')) return taskIdOrName
   const cached = taskIdCache.get(taskIdOrName)
@@ -294,6 +326,13 @@ export async function resolveApifyTaskId(token: string, taskIdOrName: string): P
   if (!body.data?.id) throw new NonRetryableError('No se pudo resolver APIFY_TASK_ID')
   taskIdCache.set(taskIdOrName, body.data.id)
   return body.data.id
+}
+
+function isAtChargeLimit(run: Record<string, unknown>): boolean {
+  const cap = Number((run.options as { maxTotalChargeUsd?: unknown } | undefined)?.maxTotalChargeUsd)
+  const spent = Number(run.usageTotalUsd)
+  // A menos de una publicación del tope ya no cabe otra.
+  return cap > 0 && spent > 0 && cap - spent < 0.007
 }
 
 export interface TaskRunUsage extends ApifyRunUsage {
@@ -336,7 +375,8 @@ export async function loadUsdPerPost(admin: SupabaseClient): Promise<number> {
   return usdPerPostFrom((data ?? []) as Array<{ posts_extracted: number; cost_usd: number | null }>)
 }
 
-export function createApifySource(token: string, taskId: string): ApifySource {
+/** `launchRun` lo aporta quien puede gastar (launch.ts); sin él, esta fuente solo lee. */
+export function createApifySource(token: string, taskId: string, launchRun?: ApifySource['launchRun']): ApifySource {
   return {
     async getRun(runId): Promise<ApifyRunInfo> {
       const res = await apifyFetch(`/actor-runs/${encodeURIComponent(runId)}`, token)
@@ -348,6 +388,7 @@ export function createApifySource(token: string, taskId: string): ApifySource {
         actorTaskId: (d.actorTaskId as string | undefined) ?? null,
         defaultDatasetId: (d.defaultDatasetId as string | undefined) ?? null,
         startedAt: (d.startedAt as string | undefined) ?? null,
+        chargeLimitReached: isAtChargeLimit(d),
       }
     },
 
@@ -382,16 +423,7 @@ export function createApifySource(token: string, taskId: string): ApifySource {
       }
     },
 
-    async launchRun(runInput) {
-      const res = await apifyFetch(`/actor-tasks/${encodeURIComponent(taskId)}/runs`, token, 20_000, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(runInput),
-      })
-      const body = (await res.json()) as { data?: { id?: string } }
-      if (!body.data?.id) throw new Error('Apify no devolvió el id de la corrida')
-      return { id: body.data.id }
-    },
+    launchRun: launchRun ?? (() => Promise.reject(new NonRetryableError('Esta ejecución no puede lanzar corridas'))),
   }
 }
 

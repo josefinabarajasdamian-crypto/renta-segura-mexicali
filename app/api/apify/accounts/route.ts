@@ -1,10 +1,7 @@
-import { randomBytes } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
-import { createAccountStore } from '@/lib/apify-sync/accounts'
-import { createAccountService, toControlError } from '@/lib/apify-sync/account-service'
-import { loadUsdPerPost } from '@/lib/apify-sync/adapters'
+import { controlFailure, createControlCenter, isPreview } from '@/lib/apify-sync/server'
 
 // Administración de cuentas de Apify (solo operador). Las credenciales entran
 // por aquí y nunca vuelven a salir: ni en respuestas ni en registros.
@@ -12,94 +9,78 @@ export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-
-function service(req: Request) {
-  if (!supabaseAdmin) return null
-  const admin = supabaseAdmin
-  const store = createAccountStore(admin)
-  // El webhook debe apuntar al dominio estable, no al de un despliegue.
-  const production = process.env.VERCEL_PROJECT_PRODUCTION_URL
-  const baseUrl = production ? `https://${production}` : new URL(req.url).origin
-  return { store, usdPerPost: () => loadUsdPerPost(admin), accounts: createAccountService({ store, env: process.env, baseUrl, newSecret: () => randomBytes(32).toString('hex') }) }
-}
-
-function failure(err: unknown) {
-  const e = toControlError(err)
-  if (e !== err) console.error('[apify-cuentas]', err instanceof Error ? err.message : err)
-  return NextResponse.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, { status: e.status })
-}
+const NO_ADMIN = { error: 'Falta configurar SUPABASE_SERVICE_ROLE_KEY.' }
 
 export async function GET(req: Request) {
   const auth = await requireAdmin()
   if (auth.denied) return auth.denied
-  const s = service(req)
-  if (!s) return NextResponse.json({ error: 'Falta configurar SUPABASE_SERVICE_ROLE_KEY.' }, { status: 500 })
+  if (!supabaseAdmin) return NextResponse.json(NO_ADMIN, { status: 500 })
+  const { store, accounts } = createControlCenter(supabaseAdmin, new URL(req.url).origin)
   try {
-    const [accounts, history] = await Promise.all([s.accounts.list(), s.store.history()])
+    const [list, history] = await Promise.all([accounts.list(), store.history()])
     return NextResponse.json({
-      accounts,
+      accounts: list,
       history: history.map((h) => ({ ...h, cost_usd: Number(h.cost_usd) })),
-      writable: process.env.VERCEL_ENV !== 'preview',
+      writable: !isPreview(),
     })
   } catch (err) {
-    return failure(err)
+    return controlFailure('apify-cuentas', err)
   }
 }
 
 export async function POST(req: Request) {
   const auth = await requireAdmin()
   if (auth.denied) return auth.denied
-  // Las vistas previas comparten base de datos y cuentas con producción.
-  if (process.env.VERCEL_ENV === 'preview') {
-    return NextResponse.json({ error: 'La administración de cuentas está deshabilitada en las vistas previas.' }, { status: 409 })
-  }
-  const s = service(req)
-  if (!s) return NextResponse.json({ error: 'Falta configurar SUPABASE_SERVICE_ROLE_KEY.' }, { status: 500 })
+  if (isPreview()) return NextResponse.json({ error: 'La administración de cuentas está deshabilitada en las vistas previas.' }, { status: 409 })
+  if (!supabaseAdmin) return NextResponse.json(NO_ADMIN, { status: 500 })
+  const { accounts } = createControlCenter(supabaseAdmin, new URL(req.url).origin)
 
   const body = (await req.json().catch(() => null)) as Record<string, unknown> | null
   const action = body?.action
   const id = typeof body?.id === 'string' && UUID.test(body.id) ? body.id : null
-  if (!body || (action !== 'create' && !id)) return NextResponse.json({ error: 'Solicitud no válida' }, { status: 400 })
+  if (!body || (action !== 'connect' && action !== 'maintain' && !id)) return NextResponse.json({ error: 'Solicitud no válida' }, { status: 400 })
 
   try {
-    let result: { message: string; ok?: boolean; id?: string; nextRunAt?: string | null }
+    let result: { message: string | null; ok?: boolean; id?: string; nextRunAt?: string | null }
     switch (action) {
-      case 'create': {
-        const { id: created, problems, created: parts } = await s.accounts.create(body, auth.email)
+      case 'connect': {
+        const r = await accounts.connect(body, auth.email)
         result =
-          problems.length === 0
-            ? { id: created, message: parts.length > 0 ? `Cuenta conectada. Se preparó: ${parts.join(', ')}.` : 'Cuenta conectada: ya tenía todo lo necesario.' }
-            : { id: created, ok: false, message: `La cuenta se guardó, pero falta completar su preparación: ${problems.join(' ')}` }
+          r.problems.length === 0
+            ? { id: r.id, message: `Cuenta "${r.label}" conectada.${r.created.length > 0 ? ` Se preparó: ${r.created.join(', ')}.` : ''}` }
+            : { id: r.id, ok: false, message: `La cuenta "${r.label}" se guardó, pero falta terminar su preparación: ${r.problems.join(' ')}` }
         break
       }
+      case 'maintain':
+        result = await accounts.maintain()
+        break
       case 'update':
-        await s.accounts.update(id as string, body)
+        await accounts.update(id as string, body)
         result = { message: 'Cambios guardados.' }
         break
-      case 'check':
-      case 'prepare': {
-        const r = await s.accounts[action](id as string)
-        result = { ok: r.ok, message: r.ok ? 'Conexión correcta: token, Task, webhook y Schedule.' : r.problems.join(' ') }
+      case 'check': {
+        const r = await accounts.check(id as string)
+        result = { ok: r.ok, message: r.ok ? 'Conexión correcta: token, grupos, webhook y horario.' : r.problems.join(' ') }
         break
       }
       case 'activate':
-        result = await s.accounts.activate(id as string)
+        result = await accounts.activate(id as string)
         break
       case 'activate_resume':
-        result = await s.accounts.activateAndResume(id as string, { usdPerPost: await s.usdPerPost(), confirm: body.confirm === true })
+        result = await accounts.activateAndResume(id as string, { confirm: body.confirm === true })
         break
       case 'pause':
-        result = await s.accounts.pause(id as string)
+        result = await accounts.pause(id as string)
         break
       case 'delete':
-        result = await s.accounts.remove(id as string)
+        result = await accounts.remove(id as string)
         break
       default:
         return NextResponse.json({ error: 'Acción no válida' }, { status: 400 })
     }
-    console.info('[apify-cuentas]', { action, id, by: auth.email })
+    if (action !== 'maintain' || result.message) console.info('[apify-cuentas]', { action, id: id ?? result.id, by: auth.email })
     return NextResponse.json({ success: true, ok: true, ...result })
   } catch (err) {
-    return failure(err)
+    return controlFailure('apify-cuentas', err)
   }
 }

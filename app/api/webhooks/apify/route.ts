@@ -12,7 +12,10 @@ import {
   saveRunCosts,
 } from '@/lib/apify-sync/adapters'
 import { buildSyncConfig, missingWebhookConfig } from '@/lib/apify-sync/config'
-import { checkBudget, createApifyControl, enforceBudget, launchBlockReason } from '@/lib/apify-sync/control'
+import { createApifyControl, enforceBudget, maxRunCostUsd } from '@/lib/apify-sync/control'
+import { launchRecovery } from '@/lib/apify-sync/launch'
+import { projectVolume, type RunInput } from '@/lib/apify-sync/project'
+import { createControlCenter, isPreview } from '@/lib/apify-sync/server'
 import { createAccountStore, loadAccount, type ApifyAccount } from '@/lib/apify-sync/accounts'
 
 export const maxDuration = 60
@@ -85,19 +88,15 @@ export async function POST(req: Request) {
     try {
       const taskId = await resolveApifyTaskId(apifyToken, account.taskId)
       const config = buildSyncConfig(taskId, startedAt + TIME_BUDGET_MS + 5_000)
-      // Las recuperaciones cuestan dinero: respetan la pausa y el tope.
-      if (config.recovery.enabled) {
-        const budget = await checkBudget(account.limits, createApifyControl(apifyToken, taskId, { timeoutMs: 5_000 }))
-        const blocked = launchBlockReason(account.limits, budget)
-        if (blocked || !account.isActive) {
-          console.warn('Recuperación automática omitida:', blocked ?? 'la cuenta no es la activa')
-          config.recovery = { ...config.recovery, enabled: false }
-        }
-      }
+      const center = createControlCenter(supabaseAdmin)
+      // Solo la cuenta activa recupera huecos. El presupuesto y el bloqueo se
+      // revisan en cada lanzamiento (launch.ts).
+      if (!account.isActive || isPreview()) config.recovery = { ...config.recovery, enabled: false }
+      const launchRun = (input: Record<string, unknown>) => launchRecovery(center.launch, account.id, input as RunInput)
       const result = await runIncrementalSync(
         {
           store: createSupabaseSyncStore(supabaseAdmin, account.id),
-          apify: createApifySource(apifyToken, taskId),
+          apify: createApifySource(apifyToken, taskId, launchRun),
           processor: createGeminiProcessor(supabaseAdmin, geminiKey),
           holder: `${apifyRunId}:${randomUUID()}`,
         },
@@ -114,13 +113,13 @@ export async function POST(req: Request) {
       // Después de guardar lo extraído: el corte nunca descarta datos pagados.
       // Una vista previa comparte la cuenta con producción: no la modifica.
       let budgetAlert: string | null = null
-      if (process.env.VERCEL_ENV !== 'preview') {
-        const control = createApifyControl(apifyToken, taskId)
-        if (account.isActive) budgetAlert = await enforceBudget(account.limits, control)
-        else {
-          // Solo la cuenta activa debe tener extracciones programadas.
-          const paused = await control.setEnabled(false).catch(() => null)
-          if (paused?.changed.length) budgetAlert = `"${account.label}" no es la cuenta activa: su Schedule se pausó`
+      if (!isPreview()) {
+        if (account.isActive || !account.id) {
+          const project = await center.store.project().catch(() => null)
+          const next = project && maxRunCostUsd(projectVolume(project), await center.launch.usdPerPost())
+          budgetAlert = await enforceBudget(account.limits, createApifyControl(apifyToken, taskId), next)
+        } else if (await center.accounts.pauseIfInactive(account.id).catch(() => false)) {
+          budgetAlert = `"${account.label}" no es la cuenta activa: su Schedule se pausó`
         }
       }
       if (budgetAlert) console.warn('[apify-presupuesto]', budgetAlert)
