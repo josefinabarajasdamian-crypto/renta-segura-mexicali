@@ -4,6 +4,7 @@
 // supabase/migrations/20261128000000_apify_incremental_sync.sql, que a su
 // vez se prueban contra Postgres real en tests/sql/run_sql_tests.sh.
 import { test } from 'node:test'
+import type { PostContext } from '../lib/apify-processing.ts'
 import assert from 'node:assert/strict'
 import {
   DEFAULT_RECOVERY_CONFIG,
@@ -244,6 +245,10 @@ class MemoryStore implements SyncStore {
         r.status = 'pending'
         r.is_update = (res.target_id ?? r.target_id) != null
       } else if (res.result === 'deferred') r.status = 'pending'
+      else if (res.result === 'saturated') {
+        r.status = 'pending'
+        r.next_attempt_at = Date.now() + (res.retry_in_seconds ?? 60) * 1000
+      }
       else if (res.result === 'retry') {
         r.attempts++
         r.status = r.attempts >= maxAttempts ? 'error' : 'pending'
@@ -388,13 +393,23 @@ class FakeGemini implements PostProcessor {
   saved = new Map<string, string>() // source_post_key → id (simula properties.source_post_key)
   failNext = 0
   maxPerRun = Infinity
+  /** Resultado fijo para la siguiente tanda. */
+  next: ProcessOutcome | null = null
+  contexts: Array<PostContext | undefined> = []
   async process(
     posts: ScrapedPost[],
     updateTargets: Map<ScrapedPost, { table: 'properties' | 'demands'; id: string }>,
     _batchIds: Map<ScrapedPost, string>,
     _deadline: number,
     sourceKeys: Map<ScrapedPost, string>,
+    contexts: Map<ScrapedPost, PostContext>,
   ) {
+    this.contexts = posts.map((p) => contexts.get(p))
+    const fixed = this.next
+    if (fixed) {
+      this.next = null
+      return { outcomes: new Map(posts.map((p) => [p, fixed])), geminiRequests: 1 }
+    }
     const outcomes = new Map<ScrapedPost, ProcessOutcome>()
     let geminiRequests = 0
     for (const post of posts) {
@@ -1084,4 +1099,49 @@ test('recuperación: si no se sabe si arrancó, no se repite ni se marca fallida
   w.apify.addRun('r2', [post('102')], { startedAt: iso(2 * MIN) })
   await w.sync('r2')
   assert.equal(tries, 2, 'una vez por grupo')
+})
+
+test('Gemini saturado: nada se pierde ni gasta intentos, por muchas veces que pase', async () => {
+  const { store, apify, gemini, sync } = setup()
+  apify.addRun('r1', [post('101')])
+  gemini.next = { status: 'saturated', retryInSeconds: 120, error: 'Gemini saturado' }
+  const first = await sync('r1')
+  assert.deepEqual([first.posts_failed, first.posts_deferred, first.posts_processed, first.error_messages], [0, 1, 0, ['Gemini saturado']])
+  for (let i = 2; i < 9; i++) {
+    const p = store.byFbId('101') as { status: string; attempts: number; next_attempt_at: number | null }
+    assert.deepEqual([p.status, p.attempts], ['pending', 0])
+    p.next_attempt_at = null
+    gemini.next = { status: 'saturated', retryInSeconds: 120, error: 'Gemini saturado' }
+    apify.addRun(`r${i}`, [])
+    await sync(`r${i}`)
+  }
+  ;(store.byFbId('101') as { next_attempt_at: number | null }).next_attempt_at = null
+  apify.addRun('r9', [])
+  assert.equal((await sync('r9')).posts_saved, 1)
+})
+
+test('lo dudoso queda para una persona, con motivo, versión y fotos; al recuperarlo conserva su contexto', async () => {
+  const { store, apify, gemini, sync } = setup()
+  const sent: Completion[] = []
+  const complete = store.complete.bind(store)
+  store.complete = async (h, r, m) => { sent.push(...r); return complete(h, r, m) }
+  apify.addRun('r1', [post('101')])
+  gemini.next = { status: 'review', decision: { by: 'ia', reason: 'descarte_dudoso' }, images: ['https://x/1.jpg'] }
+  await sync('r1')
+  assert.equal(store.byFbId('101')?.status, 'needs_manual_review')
+  assert.deepEqual([sent[0].decision, sent[0].rescued_images], [{ by: 'ia', reason: 'descarte_dudoso', version: 2 }, ['https://x/1.jpg']])
+
+  const claim = store.claim.bind(store)
+  store.claim = async (...a) => (await claim(...a)).map((c) => ({ ...c, decision: { recovered: true, forced: true }, rescued_images: ['https://x/1.jpg'] }))
+  ;(store.byFbId('101') as { status: string }).status = 'pending'
+  apify.addRun('r2', [])
+  await sync('r2')
+  assert.deepEqual(gemini.contexts, [{ recovered: true, forced: true, images: ['https://x/1.jpg'] }])
+})
+
+test('compartidas sin comentario: se identifican por el original y no cambia el hash de lo ya procesado', () => {
+  const share = (id: string): ScrapedPost => ({ ...post(id), text: '', sharedPost: { url: 'https://www.facebook.com/x/posts/9?__cft__=abc', text: 'Casa en renta' } })
+  assert.ok(computeFingerprint(share('1')))
+  assert.equal(computeFingerprint(share('1')), computeFingerprint(share('2')))
+  assert.equal(computeContentHash(post('1')), computeContentHash({ ...post('1'), sharedPost: { text: 'otra cosa' } }))
 })

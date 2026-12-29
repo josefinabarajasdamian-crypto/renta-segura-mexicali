@@ -47,6 +47,8 @@ El límite es el menor entre tu tope, el máximo de Apify y el **crédito inclui
 | Aporta poco | Menos de 5 % útil en 60 o más | Una prueba por semana |
 | Repite a otro | Más de 40 % ya venía de otro grupo | Una prueba por semana |
 
+Un grupo que rinde bien pero menos que otro tampoco se abandona: recibe al menos una muestra por semana.
+
 «Publica más de lo que cabe» avisa que del grupo solo se toma una muestra: es lo previsto con un presupuesto fijo, no un error.
 
 ## Indicadores

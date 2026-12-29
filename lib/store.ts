@@ -43,6 +43,9 @@ export interface Property {
   sourceGroup?: string
   importBatchId?: string
   renewedAt?: string
+  /** Avisos de la importación para quien revisa. */
+  importFlags?: string[]
+  possibleDuplicateOf?: string
 }
 
 export interface Demand {
@@ -100,6 +103,8 @@ interface PropertyRow {
   source_group: string | null
   import_batch_id: string | null
   renewed_at?: string | null
+  import_flags?: string[] | null
+  possible_duplicate_of?: string | null
 }
 
 interface DemandRow {
@@ -151,6 +156,8 @@ function rowToProperty(row: PropertyRow): Property {
     sourceGroup: row.source_group ?? undefined,
     importBatchId: row.import_batch_id ?? undefined,
     renewedAt: row.renewed_at ?? undefined,
+    importFlags: row.import_flags ?? undefined,
+    possibleDuplicateOf: row.possible_duplicate_of ?? undefined,
   }
 }
 

@@ -40,6 +40,7 @@
 **Implementado:** la función `public.purge_fb_scraped_posts_raw(p_older_than_days)`.
 - Vacía `raw`, `author_id` y `last_error` de los posts ya resueltos con más de N días, y conserva los identificadores. Así la deduplicación sigue funcionando y un post purgado que vuelva a aparecer **no** se manda otra vez a Gemini (verificado en pruebas).
 - Exige N ≥ 7.
+- No toca los casos de la bandeja «Descartadas por revisar» hasta 2 × N días. Las fotos rescatadas se borran al resolver el caso.
 - Solo `service_role` puede ejecutarla. **No está programada**: activarla requiere decisión del propietario, por ejemplo con pg_cron en Supabase o una llamada mensual:
   ```sql
   select public.purge_fb_scraped_posts_raw(90);

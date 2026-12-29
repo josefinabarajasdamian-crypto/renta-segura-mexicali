@@ -25,6 +25,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Toast, useToast } from '@/components/ui/toast'
 import { SyncMonitor } from '@/components/dashboard/sync-monitor'
+import { DiscardedPosts } from '@/components/dashboard/discarded-posts'
 import { HiddenProperties } from '@/components/dashboard/hidden-properties'
 import {
   usePendingReview,
@@ -47,6 +48,34 @@ function SourceBadge({ source }: { source?: string }) {
       <ScanLine className="size-3.5" />
       Importado de Facebook
     </span>
+  )
+}
+
+const FLAG_LABEL: Record<string, string> = {
+  posible_repetida: 'Posible repetida',
+  posible_vencida: 'Posiblemente vencida',
+  confirmar_vigencia: 'Confirma que siga disponible',
+  precio_dudoso: 'Revisa el precio',
+  sin_fotos: 'Sin fotos',
+  recuperada: 'Recuperada del historial',
+}
+
+function ImportFlags({ property }: { property: Property }) {
+  const flags = (property.importFlags ?? []).filter((f) => FLAG_LABEL[f])
+  if (flags.length === 0) return null
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {flags.map((f) => (
+        <span key={f} className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
+          {FLAG_LABEL[f]}
+        </span>
+      ))}
+      {property.possibleDuplicateOf && (
+        <Link href={`/propiedad/${property.possibleDuplicateOf}`} target="_blank" className="text-xs font-medium text-primary hover:underline">
+          Comparar con la anterior
+        </Link>
+      )}
+    </div>
   )
 }
 
@@ -198,6 +227,7 @@ function PendingPropertyCard({
           </>
         )}
 
+        <ImportFlags property={property} />
         <p className="text-xs text-muted-foreground">
           {normalizeWhatsapp(property.whatsapp)
             ? `WhatsApp: ${property.whatsapp}`
@@ -443,7 +473,7 @@ export default function RevisionPage() {
   async function handleApproveAllProperties() {
     setBulkBusy('properties')
     const results = await Promise.allSettled(
-      properties.map((p) =>
+      clearProperties.map((p) =>
         approveProperty(p.id, { title: p.title, price: p.price, zone: p.zone }),
       ),
     )
@@ -467,6 +497,9 @@ export default function RevisionPage() {
         : `${results.length - failed} publicada(s), ${failed} con error`,
     )
   }
+
+  // Lo que trae avisos se publica de una en una, después de verlo.
+  const clearProperties = properties.filter((p) => !p.importFlags?.length)
 
   const totalPending = properties.length + demands.length
 
@@ -619,7 +652,7 @@ export default function RevisionPage() {
                     variant="outline"
                     size="sm"
                     className="gap-1.5"
-                    disabled={bulkBusy !== null}
+                    disabled={bulkBusy !== null || clearProperties.length === 0}
                     onClick={handleApproveAllProperties}
                   >
                     {bulkBusy === 'properties' ? (
@@ -627,7 +660,7 @@ export default function RevisionPage() {
                     ) : (
                       <CheckCheck className="size-3.5" />
                     )}
-                    Publicar todo
+                    {clearProperties.length < properties.length ? `Publicar las ${clearProperties.length} sin avisos` : 'Publicar todo'}
                   </Button>
                 </div>
                 <div className="flex flex-col gap-4">
@@ -678,6 +711,7 @@ export default function RevisionPage() {
             )}
           </div>
         )}
+        <DiscardedPosts onNotify={toast.show} onQueued={handleReprocess} />
         <HiddenProperties onNotify={toast.show} />
       </main>
 

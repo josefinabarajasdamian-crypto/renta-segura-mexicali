@@ -93,7 +93,7 @@ const SAFETY = 0.95
 /** Huecos más viejos no se persiguen: esas publicaciones ya perdieron valor. */
 const RECOVERY_MAX_AGE = 2 * DAY
 const PRIORITY_WEIGHT = { 1: 0.5, 2: 1, 3: 2 } as const
-/** Un grupo flojo se vuelve a probar de vez en cuando, por si cambió. */
+/** Ningún grupo pasa más tiempo sin una muestra, rinda lo que rinda: pudo haber cambiado. */
 const WEAK_RETRY_DAYS = 7
 
 const usefulOf = (g: GroupPerformance) => g.score_useful ?? g.useful
@@ -160,6 +160,13 @@ export function planDay(o: PlanInput): DailyPlan {
   const share = (s: number) => (posts >= CHUNK ? Math.max(CHUNK, Math.round(posts * s)) : 0)
   const exploration = o.explorationShare > 0 ? spend(share(o.explorationShare), (c) => c.stage === 'explorando') : 0
   const recovery = o.recoveryShare > 0 ? spend(share(o.recoveryShare), (c) => c.recovering) : 0
+  // Un grupo que rinde menos que otro no se abandona: recibe al menos una muestra semanal.
+  for (const c of candidates.filter((x) => x.stage === 'rindiendo' && !x.closed && x.given === 0 && x.idle >= WEAK_RETRY_DAYS).sort((a, b) => b.idle - a.idle)) {
+    const step = Math.min(CHUNK, c.cap)
+    if (step > free) break
+    c.given = step
+    free -= step
+  }
   spend(posts, (c) => c.stage !== 'explorando' || !candidates.some((x) => x.stage === 'rindiendo'))
 
   const decisions = candidates.map((c): Decision => {
