@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
+import { autoPublishReady } from '@/lib/publication/service'
 import { createControlCenter, drainPending, isPreview } from '@/lib/apify-sync/server'
 
 // Lo llama el reloj de Supabase (fire_extraction_tick) solo cuando hay algo que
@@ -33,6 +34,9 @@ export async function POST(req: Request) {
   if (logged.error) console.warn('[planificador] sin bitácora:', logged.error.message)
   const geminiKey = process.env.GEMINI_API_KEY
   const queue = geminiKey ? await drainPending(supabaseAdmin, geminiKey, startedAt + DRAIN_UNTIL_MS, 'reloj').catch(() => null) : null
+  // Apagada por defecto: entonces solo lee el interruptor. Un fallo aquí no afecta a la extracción.
+  const published = await autoPublishReady(supabaseAdmin).catch(() => 0)
+  if (published > 0) console.info('[publicación automática]', { publicadas: published })
   console.info('[planificador]', step, { procesadas: queue?.posts_processed ?? null, pendientes: queue?.backlog_pending ?? null })
   return NextResponse.json({ ...step, processed: queue?.posts_processed ?? 0 })
 }

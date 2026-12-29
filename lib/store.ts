@@ -324,23 +324,22 @@ export async function getPendingProperties(): Promise<Property[]> {
   return sortByPublicationDesc((data as PropertyRow[]).map(rowToProperty))
 }
 
+/** `batchId`: aprobada junto con otras ("Publicar las N"), no después de verla una por una. */
 export async function approveProperty(
   id: string,
   overrides: { title: string; price: number | null; zone: string },
+  batchId?: string,
 ): Promise<void> {
   const client = requireClient()
-  const { data, error } = await client
-    .from('properties')
-    .update({
-      needs_review: false,
-      title: overrides.title,
-      price: overrides.price,
-      zone: overrides.zone,
-    })
-    .eq('id', id)
-    .select('id')
+  const { data, error } = await client.rpc('publish_property', {
+    p_id: id,
+    p_title: overrides.title,
+    p_price: overrides.price,
+    p_zone: overrides.zone,
+    p_batch: batchId ?? null,
+  })
   if (error) throw error
-  ensureUpdated(data, 'la propiedad')
+  ensureUpdated(data ? [id] : [], 'la propiedad')
 }
 
 export async function getPendingDemands(): Promise<Demand[]> {
