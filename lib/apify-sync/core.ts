@@ -967,6 +967,8 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
           claimed_hash: c.content_hash,
           ...('decision' in o && o.decision ? { decision: { ...o.decision, version: CLASSIFIER_VERSION, ...(c.decision?.recovered ? { recovered: true } : {}) } } : {}),
         }
+        // Sus fotos apartadas ya se borraron.
+        const forget = c.rescued_images?.length ? { rescued_images: [] } : {}
         switch (o.status) {
           case 'saved':
             stats.posts_saved++
@@ -977,18 +979,18 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
             break
           case 'duplicate':
             stats.posts_duplicate++
-            complete({ ...base, result: 'duplicate' })
+            complete({ ...base, result: 'duplicate', ...forget })
             break
           case 'ignored':
             stats.posts_discarded++
-            complete({ ...base, result: 'ignored' })
+            complete({ ...base, result: 'ignored', ...forget })
             break
           case 'review':
             complete({ ...base, result: 'needs_manual_review', rescued_images: o.images })
             break
           case 'saturated':
             if (!stats.error_messages.includes(o.error)) stats.error_messages.push(o.error)
-            complete({ ...base, result: 'saturated', error: o.error, retry_in_seconds: o.retryInSeconds })
+            complete({ ...base, result: 'saturated', error: o.error, retry_in_seconds: o.retryInSeconds, ...(o.images ? { rescued_images: o.images } : {}) })
             break
           case 'stale_target':
             complete({ ...base, result: 'needs_manual_review' })

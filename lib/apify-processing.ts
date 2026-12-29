@@ -135,7 +135,7 @@ export type PostOutcome =
   /** Decide una persona. Conserva las fotos, que en Facebook caducan. */
   | { status: 'review'; decision: Decision; images: string[] }
   /** Gemini sin capacidad: no cuenta como intento. */
-  | { status: 'saturated'; retryInSeconds: number; error: string }
+  | { status: 'saturated'; retryInSeconds: number; error: string; images?: string[] }
   | { status: 'error'; error: string }
 
 export type UpdateTarget = { table: Target; id: string }
@@ -222,7 +222,25 @@ export async function processApifyPosts(
     return run
   }
 
+  // Gemini puede tardar días en responder y las fotos de Facebook caducan antes: lo que
+  // parece una renta guarda las suyas aunque todavía no se pueda clasificar.
   const handle = async (post: ApifyPost): Promise<PostOutcome> => {
+    const kept = contexts?.get(post)?.images ?? []
+    try {
+      const outcome = await classify(post)
+      // Las fotos apartadas de algo que no se importó ya no hacen falta.
+      if (kept.length > 0 && (outcome.status === 'ignored' || outcome.status === 'duplicate')) await removeStoredImages(admin, kept).catch(() => undefined)
+      return outcome
+    } catch (err) {
+      if (!(err instanceof SaturatedError)) throw err
+      const content = contents.get(post) as PostContent
+      const rescue = kept.length === 0 && !updateTargets?.has(post) && looksLikeRental(content)
+      const images = rescue ? await uploadAll(admin, await fetchAll(content.photos, fetchImage)) : []
+      return { status: 'saturated', retryInSeconds: err.retryInSeconds, error: err.message, ...(images.length > 0 ? { images } : {}) }
+    }
+  }
+
+  const classify = async (post: ApifyPost): Promise<PostOutcome> => {
     const sourceKey = sourceKeys?.get(post)
     const context = contexts?.get(post) ?? {}
     const content = contents.get(post) as PostContent
@@ -272,7 +290,6 @@ export async function processApifyPosts(
     const post = posts[index]
     if (!result) outcomes.set(post, { status: 'deferred' }) // no se alcanzó a intentar
     else if (result.status === 'fulfilled') outcomes.set(post, result.value)
-    else if (result.reason instanceof SaturatedError) outcomes.set(post, { status: 'saturated', retryInSeconds: result.reason.retryInSeconds, error: result.reason.message })
     else {
       const error = errorToMessage(result.reason)
       console.error('Error procesando post de Apify:', error)

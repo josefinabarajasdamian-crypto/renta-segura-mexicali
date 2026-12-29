@@ -35,7 +35,7 @@ Posible repetida, posiblemente vencida (más de 30 días), confirmar disponibili
 
 En *Revisar publicaciones → Descartadas por revisar → Volver a clasificar*. Devuelve a la cola lo descartado en los últimos 30 días que podría ser una renta, hasta 60 por vez. No llama a Apify y nada se publica solo.
 
-**Las fotos de Facebook caducan a los pocos días.** Lo que se recupere después llega sin fotos.
+**Las fotos de Facebook caducan a los pocos días.** Lo que se recupere después llega sin fotos. Si Gemini está saturado, las de lo que parece una renta se guardan igual mientras espera.
 
 ## Gemini
 

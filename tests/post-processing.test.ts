@@ -146,6 +146,28 @@ test('saturación: se detiene toda la tanda y nadie pierde un intento', async ()
   assert.deepEqual(paused, [null], 'cuenta como una sola saturación')
 })
 
+test('Gemini saturado: las fotos de lo que parece renta se guardan antes de que caduquen', async () => {
+  const { c } = classifierWith(Array.from({ length: 3 }, () => reply(503, {})))
+  const db = memoryAdmin()
+  const rental: ApifyPost = { url: 'r', text: 'Se renta casa en el Centro, depósito y mes', attachments: attach(P1, P2) }
+  const other: ApifyPost = { url: 'o', text: 'Curso de repostería', attachments: attach(P3) }
+  const kept: ApifyPost = { url: 'k', text: 'Se renta departamento, depósito y mes', attachments: attach(P4) }
+  const { outcomes } = await processApifyPosts([rental, other, kept], db.admin, 'k', free, {
+    classifier: c, fetchImage: async (u) => images.get(u) ?? null, contexts: new Map([[kept, { images: ['https://store.test/property-images/ya.jpg'] }]]),
+  })
+  const saved = (p: ApifyPost) => { const o = outcomes.get(p); return o?.status === 'saturated' ? (o.images?.length ?? 0) : -1 }
+  assert.deepEqual([saved(rental), saved(other), saved(kept)], [2, 0, 0], 'solo rentas, y una sola vez')
+  assert.equal(db.stored.size, 2)
+})
+
+test('si al final no se importa, sus fotos apartadas se borran', async () => {
+  const post: ApifyPost = { url: 'x', text: 'Rento local comercial', attachments: attach(P1) }
+  const db = memoryAdmin()
+  db.stored.add('a.jpg')
+  await run([post], IGNORE, { admin: db, contexts: new Map([[post, { images: ['https://store.test/property-images/a.jpg'] }]]) })
+  assert.equal(db.stored.size, 0)
+})
+
 test('límite por minuto y por día: espera lo que toca', async () => {
   const minute = classifierWith([reply(429, { error: { details: [{ retryDelay: '48.8s' }] } })])
   await assert.rejects(minute.c.classify({} as never, []), { retryInSeconds: 49 })

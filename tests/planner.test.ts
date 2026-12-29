@@ -134,3 +134,10 @@ test('a medio día: lo ya pedido se respeta, no se repite y el resto va a los de
   assert.ok(got(p).solo >= 12, 'lo que queda del día se aprovecha')
   assert.ok(got(p).casas + got(p).solo <= 18)
 })
+
+test('un grupo que rinde menos no se abandona: al menos una muestra por semana', () => {
+  const idle = (n: number) => got(plan([{ ...CASAS, last_run_at: ago(1) }, { ...SOLO, last_run_at: ago(n) }], { leftUsd: 3.8 })).solo
+  assert.equal(idle(2), 0, 'recién visto, compite por rendimiento')
+  assert.equal(idle(7), 3)
+  assert.equal(got(plan([{ ...CASAS, last_run_at: ago(1) }, { ...SOLO, last_run_at: ago(9) }], { leftUsd: 0.1 })).solo, 0, 'nunca por encima del presupuesto')
+})
