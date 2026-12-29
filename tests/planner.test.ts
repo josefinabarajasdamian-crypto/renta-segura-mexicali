@@ -141,3 +141,37 @@ test('un grupo que rinde menos no se abandona: al menos una muestra por semana',
   assert.equal(idle(7), 3)
   assert.equal(got(plan([{ ...CASAS, last_run_at: ago(1) }, { ...SOLO, last_run_at: ago(9) }], { leftUsd: 0.1 })).solo, 0, 'nunca por encima del presupuesto')
 })
+
+const WEAK = g('flojo', { extracted: 100, unique_posts: 100, useful: 0, posts_per_day: 50 })
+const COPY = g('copia', { extracted: 100, unique_posts: 100, useful: 20, cross_duplicates: 60, posts_per_day: 50 })
+test('rotación semanal: los improductivos y redundantes también se vuelven a probar', () => {
+  const day = (idle: number, over: Partial<PlanInput> = {}) => plan([{ ...CASAS }, { ...WEAK, last_run_at: ago(idle) }], { leftUsd: 3.8, ...over })
+  assert.equal(got(day(6)).flojo, 0)
+  assert.equal(got(day(6.9)).flojo, 3, 'la visita se anota al terminar la corrida: a la semana ya toca')
+  assert.match(day(6.9).decisions[1].why, /improductivo: prueba semanal/)
+  assert.ok(got(day(6.9)).casas >= 12, 'el resto sigue en el que rinde')
+  assert.equal(got(day(30, { leftUsd: 0.9 })).flojo, 0, 'con presupuesto para una sola muestra, no')
+  assert.equal(got(plan([CASAS, { ...COPY, last_run_at: ago(8) }], { leftUsd: 3.8 })).copia, 3)
+})
+test('varios grupos flojos se turnan: uno por día, y antes va el que rinde', () => {
+  const st = [{ ...CASAS }, { ...SOLO, last_run_at: ago(8) }, ...[9, 12, 10].map((d, i) => ({ ...(i ? WEAK : COPY), group_key: `w${i}`, group: { ...WEAK.group, group_key: `w${i}` }, last_run_at: ago(d) }))]
+  const p = plan(st, { leftUsd: 3.8 })
+  assert.deepEqual([got(p).solo, got(p).w0, got(p).w1, got(p).w2], [3, 0, 3, 0], 'el que más lleva esperando')
+  const visits: Record<string, number> = {}
+  for (let d = 0; d < 7; d++) {
+    const now = NOW + d * DAY
+    const q = plan(st, { leftUsd: 3.8, now, cycleEnd: new Date(now + 30 * DAY).toISOString() })
+    assert.ok(q.decisions.filter((x) => x.group_key.startsWith('w') && x.posts > 0).length <= 1)
+    assert.ok(q.decisions.reduce((n, x) => n + x.posts, 0) <= q.budget.posts)
+    for (const x of q.decisions) if (x.posts > 0) { visits[x.group_key] = (visits[x.group_key] ?? 0) + 1; (st.find((s) => s.group_key === x.group_key) as GroupState).last_run_at = new Date(now + 600_000).toISOString() }
+  }
+  assert.deepEqual([visits.w0, visits.w1, visits.w2], [1, 1, 1], 'en siete días pasan todos')
+})
+test('la prueba semanal no se paga dos veces el mismo día', () => {
+  const p = plan([CASAS, { ...WEAK, last_run_at: ago(8) }, { ...COPY, last_run_at: ago(8) }], { leftUsd: 3.8, visited: new Map([['flojo', 3]]), maxPosts: 18 })
+  assert.deepEqual([got(p).flojo, got(p).copia], [3, 0])
+})
+test('si solo caben dos muestras, son para los que rinden', () => {
+  const p = plan([{ ...SOLO, last_run_at: ago(8) }, { ...CASAS, last_run_at: ago(8) }, { ...WEAK, last_run_at: ago(13) }], { leftUsd: 1.5 })
+  assert.deepEqual([p.budget.posts >= 6 && p.budget.posts < 9, got(p).solo, got(p).casas, got(p).flojo], [true, 3, 3, 0])
+})

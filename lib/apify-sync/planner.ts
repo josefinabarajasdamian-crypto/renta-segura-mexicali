@@ -14,7 +14,7 @@ export interface GroupPerformance {
   duplicates: number
   /** Repetidas de otro grupo de la lista. */
   cross_duplicates: number
-  /** Propiedades guardadas que siguen en el catálogo. */
+  /** Aprobadas más borradores nuevos sin avisos. */
   useful: number
   demands: number
   zones: number
@@ -26,6 +26,13 @@ export interface GroupPerformance {
   /** Lo mismo que útiles y extraídas, pero lo reciente pesa más (mitad cada 14 días). */
   score_useful?: number
   score_extracted?: number
+  /** Desglose de lo guardado (ver fb_post_outcomes). */
+  approved?: number
+  potential?: number
+  recovered?: number
+  doubtful?: number
+  discarded?: number
+  brand_new?: number
 }
 
 export interface GroupState extends GroupPerformance {
@@ -95,6 +102,8 @@ const RECOVERY_MAX_AGE = 2 * DAY
 const PRIORITY_WEIGHT = { 1: 0.5, 2: 1, 3: 2 } as const
 /** Ningún grupo pasa más tiempo sin una muestra, rinda lo que rinda: pudo haber cambiado. */
 const WEAK_RETRY_DAYS = 7
+/** La visita se anota al terminar la corrida: sin margen, «cada semana» sería cada ocho días. */
+const DUE_DAYS = WEAK_RETRY_DAYS - 0.5
 
 const usefulOf = (g: GroupPerformance) => g.score_useful ?? g.useful
 const paidOf = (g: GroupPerformance) => g.score_extracted ?? g.extracted
@@ -133,7 +142,8 @@ export function planDay(o: PlanInput): DailyPlan {
       closed: visited.has(s.group_key),
       // El máximo propio del grupo, si lo tiene, siempre se respeta.
       cap: Math.min(expected, s.group.results_limit ?? MAX_PER_GROUP, MAX_PER_GROUP, weak ? CHUNK : stage === 'explorando' ? 12 : Infinity),
-      rests: weak && idle < WEAK_RETRY_DAYS,
+      rests: weak && idle < DUE_DAYS,
+      sample: false,
     }
   })
   type Candidate = (typeof candidates)[number]
@@ -160,14 +170,23 @@ export function planDay(o: PlanInput): DailyPlan {
   const share = (s: number) => (posts >= CHUNK ? Math.max(CHUNK, Math.round(posts * s)) : 0)
   const exploration = o.explorationShare > 0 ? spend(share(o.explorationShare), (c) => c.stage === 'explorando') : 0
   const recovery = o.recoveryShare > 0 ? spend(share(o.recoveryShare), (c) => c.recovering) : 0
-  // Un grupo que rinde menos que otro no se abandona: recibe al menos una muestra semanal.
-  for (const c of candidates.filter((x) => x.stage === 'rindiendo' && !x.closed && x.given === 0 && x.idle >= WEAK_RETRY_DAYS).sort((a, b) => b.idle - a.idle)) {
+  // Rotación semanal: nadie queda sin muestra. Primero los que rinden; de los que aportan
+  // poco o repiten a otro, uno por día y solo si queda para algo más que esa prueba.
+  let weakToday = candidates.some((c) => c.weak && c.given > 0)
+  const due = candidates.filter((c) => c.stage !== 'explorando' && !c.closed && c.given === 0 && c.idle >= DUE_DAYS)
+  for (const c of due.sort((a, b) => Number(a.weak) - Number(b.weak) || b.idle - a.idle)) {
     const step = Math.min(CHUNK, c.cap)
     if (step > free) break
+    if (c.weak && (weakToday || posts < 2 * CHUNK)) continue
+    weakToday ||= c.weak
+    c.sample = true
     c.given = step
     free -= step
   }
-  spend(posts, (c) => c.stage !== 'explorando' || !candidates.some((x) => x.stage === 'rindiendo'))
+  const productive = candidates.some((x) => x.stage === 'rindiendo')
+  spend(posts, (c) => c.stage === 'rindiendo' || (c.stage === 'explorando' && !productive))
+  // Más pruebas de grupos flojos solo con lo que los demás ya no aprovechan.
+  spend(posts, (c) => c.weak)
 
   const decisions = candidates.map((c): Decision => {
     const pct = `${Math.round(c.rate * 100)}% útil`
@@ -178,7 +197,7 @@ export function planDay(o: PlanInput): DailyPlan {
       ? `${c.stage}: se vuelve a probar en ${Math.ceil(WEAK_RETRY_DAYS - c.idle)} días`
       : c.given === 0
         ? posts < CHUNK ? 'sin presupuesto hoy' : `hoy rinden más otros grupos (${pct})`
-        : c.stage === 'explorando' ? 'muestra para conocerlo' : c.weak ? `${c.stage}: prueba semanal` : c.recovering ? `${pct}, con hueco por cubrir` : pct
+        : c.stage === 'explorando' ? 'muestra para conocerlo' : c.weak ? `${c.stage}: prueba semanal` : c.recovering ? `${pct}, con hueco por cubrir` : c.sample && c.given <= CHUNK ? `muestra semanal (${pct})` : pct
     return { group_key: c.s.group_key, stage: c.stage, posts: c.given, expected: c.expected, yield: Math.round(c.rate * 1000) / 1000, saturated, why }
   })
 

@@ -36,6 +36,7 @@ export function memoryAdmin(seed: Partial<Record<'properties' | 'demands', Row[]
       insert: (r: Row) => { mode = 'insert'; payload = r; return q },
       update: (r: Row) => { mode = 'update'; payload = r; return q },
       eq: (c: string, v: unknown) => { filters.push((r) => r[c] === v); return q },
+      is: (c: string, v: unknown) => { filters.push((r) => (r[c] ?? null) === v); return q },
       in: (c: string, v: unknown[]) => { filters.push((r) => v.includes(r[c])); return q },
       like: (c: string, v: string) => { filters.push((r) => String(r[c] ?? '').endsWith(v.slice(1))); return q },
       overlaps: (c: string, v: unknown[]) => { filters.push((r) => Array.isArray(r[c]) && (r[c] as unknown[]).some((x) => v.includes(x))); return q },

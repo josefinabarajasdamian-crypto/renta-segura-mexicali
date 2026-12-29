@@ -55,3 +55,7 @@ Se calculan siempre desde las publicaciones, así que lo recuperado suma al grup
 4. Recuperar el historial desde el panel cuando se autorice.
 
 Para revertir: *Instant Rollback* en Vercel. La base no se toca: el código anterior funciona con la migración aplicada.
+
+## Borradores anteriores a estas reglas
+
+«Procesar pendientes» compara una vez cada borrador que se importó antes de existir la detección de repetidas (los que no tienen huella de fotos). Solo pone el aviso y el enlace al anuncio parecido: no elimina nada ni toca lo publicado.

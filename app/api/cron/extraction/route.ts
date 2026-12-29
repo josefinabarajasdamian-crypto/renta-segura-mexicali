@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { createControlCenter, drainPending, isPreview } from '@/lib/apify-sync/server'
@@ -27,6 +28,9 @@ export async function POST(req: Request) {
     // Ocupado o Apify sin responder: el reloj vuelve a llamar en una hora.
     step = { state: 'error', detail: err instanceof Error ? err.message : 'error' }
   }
+  // Bitácora del planificador; si no se puede guardar, el trabajo sigue.
+  const logged = await supabaseAdmin.from('extraction_ticks').update({ result: step }).eq('token_hash', createHash('sha256').update(body.token).digest('hex'))
+  if (logged.error) console.warn('[planificador] sin bitácora:', logged.error.message)
   const geminiKey = process.env.GEMINI_API_KEY
   const queue = geminiKey ? await drainPending(supabaseAdmin, geminiKey, startedAt + DRAIN_UNTIL_MS, 'reloj').catch(() => null) : null
   console.info('[planificador]', step, { procesadas: queue?.posts_processed ?? null, pendientes: queue?.backlog_pending ?? null })

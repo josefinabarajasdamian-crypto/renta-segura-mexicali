@@ -7,6 +7,8 @@ import { ApiError, apiFetchJson } from '@/lib/client-fetch'
 import type { GroupView } from '@/lib/apify-sync/account-service'
 import { RESULTS_LIMITS } from '@/lib/apify-sync/control'
 import type { DailyPlan, Decision } from '@/lib/apify-sync/planner'
+import type { Projection } from '@/lib/apify-sync/projection'
+import { totalsOf, type DayResult, type Totals } from '@/lib/apify-sync/results'
 import { cn } from '@/lib/utils'
 
 /** Estado de extracción del grupo (fb_group_checkpoints). */
@@ -31,6 +33,7 @@ interface GroupsResponse {
     reason: string | null
     budget: DailyPlan['budget'] | null
     decisions: Decision[]
+    projection?: Projection
   } | null
   writable: boolean
 }
@@ -155,6 +158,18 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
               Quedan {usd(plan.budget.leftUsd)} para {plan.budget.daysLeft} día(s): {usd(plan.budget.todayUsd)} por día.
             </p>
           )}
+          {plan.projection && plan.projection.posts > 0 && (
+            <p className="text-muted-foreground">
+              Resto del ciclo, en conjunto: unas {plan.projection.posts} publicaciones por {usd(plan.projection.usd)} (
+              {plan.projection.groups
+                .map((p) => {
+                  const g = groups.find((x) => x.group_key === p.group_key)
+                  return `${g ? title(g) : p.group_key}: ${p.posts}`
+                })
+                .join('; ')}
+              ).
+            </p>
+          )}
           {plan.reason && <p className="text-destructive">{plan.reason}</p>}
         </div>
       )}
@@ -173,6 +188,7 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
           ))}
         </dl>
       )}
+      <DailyResults name={(key) => { const g = groups.find((x) => x.group_key === key); return g ? title(g) : key.slice(2) }} />
       {error && <p className="text-destructive">{error}</p>}
       {notice && (
         <p role="status" className={notice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-destructive'}>
@@ -226,8 +242,13 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
               </p>
               {perf && perf.extracted > 0 && (
                 <p className="text-foreground">
-                  <span className="font-semibold">{perf.useful} propiedades</span> de {perf.extracted} publicaciones ({pct(perf.useful / perf.extracted)})
+                  <span className="font-semibold">{perf.useful} propiedades útiles</span> de {perf.extracted} publicaciones ({pct(perf.useful / perf.extracted)})
                   {g.usdPerUseful !== null && ` · ${usd(g.usdPerUseful)} cada una`}
+                  <span className="block text-muted-foreground">
+                    {perf.approved ?? 0} aprobadas · {perf.potential ?? 0} por revisar · {perf.brand_new ?? 0} recién publicadas al llegar
+                    {(perf.recovered ?? 0) > 0 && ` · ${perf.recovered} recuperadas del historial`}
+                    {(perf.doubtful ?? 0) > 0 && ` · ${perf.doubtful} en duda`}
+                  </span>
                 </p>
               )}
               {today && g.status === 'active' && (
@@ -362,5 +383,64 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
         })}
       </ul>
     </div>
+  )
+}
+
+/** Lo que se pidió y lo que dio cada día. Se consulta al abrirlo. */
+function DailyResults({ name }: { name: (key: string) => string }) {
+  const [data, setData] = useState<{ days: DayResult[]; totals: Totals } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const line = (t: Totals) =>
+    [
+      `${t.posts} publicaciones`,
+      `${t.useful} útiles`,
+      t.usd === null ? 'costo por confirmar' : `${usd(t.usd)}${t.usdPerUseful === null ? '' : ` (${usd(t.usdPerUseful)} por útil)`}`,
+      t.freshnessHours === null ? null : `llegan a las ${t.freshnessHours} h`,
+      `${t.repeated} repetidas, ${t.crossDuplicates} de otro grupo`,
+      t.doubtful > 0 ? `${t.doubtful} en duda` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  return (
+    <details
+      onToggle={(e) => {
+        if (!e.currentTarget.open) return
+        apiFetchJson<{ days: DayResult[]; totals: Totals }>('/api/apify/results?days=7', { timeoutMs: 30_000 })
+          .then((d) => {
+            setData(d)
+            setError(null)
+          })
+          .catch((err) => setError(err instanceof ApiError ? err.message : 'No se pudieron cargar los resultados'))
+      }}
+    >
+      <summary className="cursor-pointer font-medium text-foreground">Resultados de los últimos 7 días</summary>
+      <div className="mt-2 space-y-2 tabular-nums">
+        {error && <p className="text-destructive">{error}</p>}
+        {!data && !error && <Loader2 className="size-4 animate-spin text-muted-foreground" aria-label="Cargando resultados" />}
+        {data?.days.length === 0 && <p className="text-muted-foreground">Todavía no hay extracciones en estos días.</p>}
+        {data && data.days.length > 0 && <p className="font-semibold text-foreground">Total: {line(data.totals)}</p>}
+        {data?.days.map((d) => (
+          <div key={d.day} className="space-y-0.5 border-t border-border pt-2">
+            <p className="text-foreground">
+              <span className="font-semibold">{d.day}</span> · {line(d.totals)}
+            </p>
+            {d.note && <p className="text-amber-700 dark:text-amber-400">{d.note}</p>}
+            <ul className="text-muted-foreground">
+              {d.plan?.decisions.map((x) => (
+                <li key={x.group_key}>
+                  {name(x.group_key)}: {x.posts} planeadas · {x.why}
+                </li>
+              ))}
+              {d.runs.map((r) => (
+                <li key={`${r.run_id}${r.group_key}`}>
+                  {date(r.started_at)} · {r.group_key ? name(r.group_key) : 'Sin publicaciones'} · {KIND[r.kind] ?? r.kind}
+                  {r.status === 'failed' && ' · falló'} · {line(totalsOf([r]))}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </details>
   )
 }

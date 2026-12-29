@@ -51,7 +51,7 @@ export function localDate(now: number, timezone: string): { date: string; hour: 
   return { date: `${get('year')}-${get('month')}-${get('day')}`, hour: Number(get('hour')) }
 }
 
-type Draft = { plan: DailyPlan; /** Hay trabajo, pero su dinero sigue reservado. */ waiting: boolean } | { blocked: string; transient: boolean }
+type Draft = { plan: DailyPlan; /** Con qué se calculó: sirve para proyectar el resto del ciclo. */ input: PlanInput; /** Hay trabajo, pero su dinero sigue reservado. */ waiting: boolean } | { blocked: string; transient: boolean }
 
 /** Lo que se decidiría ahora mismo. No guarda ni lanza nada. */
 export async function draftPlan(deps: PlannerDeps, project: Project, account: ApifyAccount, now: number, today: Pick<PlanInput, 'visited' | 'maxPosts'> = {}): Promise<Draft> {
@@ -70,8 +70,7 @@ export async function draftPlan(deps: PlannerDeps, project: Project, account: Ap
     recovery_from: gaps.get(group.group_key) ?? null,
   }))
   const left = remainingUsd(budget) ?? 0
-  const plan = (leftUsd: number) =>
-    planDay({
+  const inputFor = (leftUsd: number): PlanInput => ({
       now,
       leftUsd,
       cycleEnd: usage?.cycleEnd ?? null,
@@ -81,8 +80,10 @@ export async function draftPlan(deps: PlannerDeps, project: Project, account: Ap
       groups,
       ...today,
     })
-  const result = plan(Math.max(0, left - reserved))
-  return { plan: result, waiting: result.batches.length === 0 && reserved > 0 && plan(left).batches.length > 0 }
+  const plan = (leftUsd: number) => planDay(inputFor(leftUsd))
+  const input = inputFor(Math.max(0, left - reserved))
+  const result = planDay(input)
+  return { plan: result, input, waiting: result.batches.length === 0 && reserved > 0 && plan(left).batches.length > 0 }
 }
 
 /**
@@ -138,7 +139,8 @@ export async function plannerStep(deps: PlannerDeps, now = Date.now()): Promise<
     const patch = {
       // El máximo del día queda fijo; el resto refleja la última decisión.
       budget: { ...draft.plan.budget, posts: saved?.budget.posts ?? draft.plan.budget.posts },
-      decisions: draft.plan.decisions,
+      // Lo ya pedido conserva el motivo con que se decidió: es la bitácora del día.
+      decisions: draft.plan.decisions.map((d) => (visited.has(d.group_key) && saved?.decisions.find((x) => x.group_key === d.group_key)) || d),
       batches: [...(saved?.batches.slice(0, n) ?? []), next],
     }
     const plan = saved ?? (await deps.plans.createPlan({ plan_date: date, account_id: account.id, status: 'running', reason: null, ...patch }))
