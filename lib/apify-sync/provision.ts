@@ -1,8 +1,8 @@
-// Lleva una cuenta de Apify al estado que define el proyecto: Task, webhook y
-// Schedule. Todo es idempotente: busca antes de crear, compara antes de escribir
-// y vuelve a buscar si Apify no contesta. El Schedule nace SIEMPRE en pausa y
-// nada aquí lanza corridas, enciende horarios ni elimina recursos.
-import { ControlError, NO_RESPONSE, relativeWindowMinutes, type ApifyCall, type ApifyControl, type TaskSchedule } from './control.ts'
+// Lleva una cuenta de Apify al estado que define el proyecto: Task y webhook. No
+// crea horarios: decidir cuándo extraer es del planificador. Todo es idempotente:
+// busca antes de crear, compara antes de escribir y vuelve a buscar si Apify no
+// contesta. Nada aquí lanza corridas ni elimina recursos.
+import { ControlError, NO_RESPONSE, type ApifyCall, type ApifyControl } from './control.ts'
 import { inputErrors, type DesiredState, type InputSchema, type RunInput } from './project.ts'
 
 const NAME = 'renta-segura-extraccion'
@@ -141,76 +141,14 @@ export async function ensureTask(
   return created.id
 }
 
-// ---- Schedule -------------------------------------------------------------
-
-const scheduleActions = (taskId: string, d: DesiredState) =>
-  d.overrides.map((input) => ({ type: 'RUN_ACTOR_TASK', actorTaskId: taskId, ...(input ? { input } : {}) }))
-
-function scheduleMatches(s: TaskSchedule, d: DesiredState): boolean {
-  return s.cron === d.cron && s.timezone === d.timezone && same(s.actions.map((a) => a.input), d.overrides)
-}
-
-function onlySchedule(schedules: TaskSchedule[]): TaskSchedule | null {
-  if (schedules.length > 1) throw new ControlError(`Hay ${schedules.length} Schedules para esta Task. Deja solo uno en Apify.`)
-  if (schedules[0]?.shared) throw new ControlError(`El Schedule "${schedules[0].name}" también ejecuta otras Tasks. No se modificó nada; ajústalo en Apify.`)
-  return schedules[0] ?? null
-}
-
-/** Crea el Schedule, siempre EN PAUSA. Encenderlo es otro paso, tras revisar el presupuesto. */
-async function createPausedSchedule(call: ApifyCall, taskId: string, d: DesiredState): Promise<void> {
-  const payload = {
-    name: NAME,
-    title: 'Renta Segura: extracción programada',
-    isEnabled: false,
-    isExclusive: true,
-    cronExpression: d.cron,
-    timezone: d.timezone,
-    actions: scheduleActions(taskId, d),
+/** Deja la Task como dice el proyecto. Solo escribe lo que difiere. */
+export async function applyDesired(call: ApifyCall, taskId: string, d: DesiredState, done: string[]): Promise<void> {
+  const [task, input] = await Promise.all([findTask(call, taskId), readInput(call, taskId)])
+  if (!covers(input, d.input)) {
+    await call(`${taskPath(taskId)}/input`, 'PUT', d.input)
+    done.push('grupos y límites')
   }
-  const byName = async () => {
-    const list = await call<{ data?: { items?: Array<{ id: string; name?: string }> } }>('/schedules?limit=1000')
-    return list.data?.items?.find((s) => s.name === NAME) ?? null
-  }
-  // El nombre es único en la cuenta: si quedó uno nuestro de una Task borrada, se reutiliza.
-  const old = await byName()
-  const made = old ?? (await createOnce(async () => (await call<{ data?: { id: string } }>('/schedules', 'POST', payload)).data ?? null, byName, 'el Schedule creado'))
-  if (old) await call(`/schedules/${encodeURIComponent(made.id)}`, 'PUT', payload)
-}
-
-/**
- * Deja la Task y el Schedule como dice el proyecto. Solo escribe lo que difiere
- * y nunca cambia si el Schedule está encendido o en pausa. El orden evita
- * huecos: al ampliar la ventana, primero la Task; al reducirla, primero el horario.
- */
-export async function applyDesired(call: ApifyCall, control: ApifyControl, taskId: string, d: DesiredState, done: string[]): Promise<void> {
-  const [task, input, schedules] = await Promise.all([findTask(call, taskId), readInput(call, taskId), control.listTaskSchedules()])
-  const current = onlySchedule(schedules)
-  const syncInput = async () => {
-    if (!covers(input, d.input)) {
-      await call(`${taskPath(taskId)}/input`, 'PUT', d.input)
-      done.push('grupos y límites')
-    }
-    if (!covers(task?.options ?? {}, d.options)) await call(taskPath(taskId), 'PUT', { options: { ...(task?.options ?? {}), ...d.options } })
-  }
-  const syncSchedule = async () => {
-    if (!current) {
-      await createPausedSchedule(call, taskId, d)
-      done.push('horario en pausa')
-    } else if (!scheduleMatches(current, d)) {
-      await call(`/schedules/${encodeURIComponent(current.id)}`, 'PUT', { cronExpression: d.cron, timezone: d.timezone, actions: scheduleActions(taskId, d) })
-      done.push('horario actualizado')
-    }
-  }
-  const before = relativeWindowMinutes(input.onlyPostsNewerThan)
-  const after = relativeWindowMinutes(d.input.onlyPostsNewerThan)
-  const shrinking = before !== null && after !== null && after < before
-  if (shrinking) {
-    await syncSchedule()
-    await syncInput()
-  } else {
-    await syncInput()
-    await syncSchedule()
-  }
+  if (!covers(task?.options ?? {}, d.options)) await call(taskPath(taskId), 'PUT', { options: { ...(task?.options ?? {}), ...d.options } })
 }
 
 // ---- Webhook --------------------------------------------------------------
@@ -229,11 +167,12 @@ async function listProjectWebhooks(call: ApifyCall): Promise<RawWebhook[]> {
   return (list.data?.items ?? []).filter((w) => (w.requestUrl ?? '').includes(WEBHOOK_PATH))
 }
 
-export function webhookUrl(baseUrl: string, accountId: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}${WEBHOOK_PATH}?account=${accountId}`
+/** La cuenta original (null) usa la dirección sin identificador. */
+export function webhookUrl(baseUrl: string, accountId: string | null): string {
+  return `${baseUrl.replace(/\/+$/, '')}${WEBHOOK_PATH}${accountId ? `?account=${accountId}` : ''}`
 }
 
-/** Crea o corrige el webhook. El secreto va en una cabecera, nunca en la URL. */
+/** Crea o corrige el webhook. Uno desactivado no se toca: se crea otro. El secreto va en una cabecera, nunca en la URL. */
 export async function ensureWebhook(call: ApifyCall, taskId: string, url: string, secret: string, done: string[]): Promise<void> {
   const payload = {
     eventTypes: EVENTS,
@@ -241,7 +180,7 @@ export async function ensureWebhook(call: ApifyCall, taskId: string, url: string
     requestUrl: url,
     headersTemplate: JSON.stringify({ 'x-apify-secret': secret }),
   }
-  const find = async () => (await listProjectWebhooks(call)).find((w) => w.condition?.actorTaskId === taskId) ?? null
+  const find = async () => (await listProjectWebhooks(call)).find((w) => w.condition?.actorTaskId === taskId && w.isEnabled !== false) ?? null
   const existing = await find()
   if (existing) {
     await call(`/webhooks/${encodeURIComponent(existing.id)}`, 'PUT', payload)
@@ -266,11 +205,11 @@ export async function webhookProblem(call: ApifyCall, task: { id: string; actId?
   if (own.length === 0) {
     if (expectedUrl !== null) return 'Falta el webhook hacia Renta Segura.'
     return hooks.length === 0
-      ? 'No se encontró en Apify un webhook hacia Renta Segura. Revísalo en la Task, pestaña Integrations.'
+      ? 'No se encontró en Apify un webhook hacia Renta Segura.'
       : 'Hay un webhook hacia Renta Segura, pero está ligado a otra Task u otro Actor.'
   }
   const live = own.filter((w) => w.isEnabled !== false)
-  if (live.length === 0) return 'El webhook hacia Renta Segura está desactivado en Apify. Actívalo en la Task, pestaña Integrations.'
+  if (live.length === 0) return 'El webhook hacia Renta Segura está desactivado en Apify.'
   if (!live.some((w) => !w.eventTypes || w.eventTypes.includes(EVENTS[0]))) return 'El webhook no avisa cuando una corrida termina bien.'
   return null
 }
@@ -288,12 +227,9 @@ export async function inspect(
   const [input, webhook, schedules] = await Promise.all([readInput(call, task.id), webhookProblem(call, task, o.webhookUrl), control.listTaskSchedules()])
   const problems = webhook ? [webhook] : []
   if (task.actId && task.actId !== o.actorId) problems.push('La Task usa otro Actor.')
-  if (schedules.length === 0) problems.push('Falta el Schedule de la extracción.')
-  if (schedules.length > 1) problems.push(`Hay ${schedules.length} Schedules para esta Task. Deja solo uno en Apify.`)
-  if (schedules.some((s) => s.shared)) problems.push('El Schedule también ejecuta otras Tasks.')
+  if (schedules.some((s) => s.enabled)) problems.push('Apify tiene un horario encendido para esta Task; ahora decide Renta Segura.')
   if (o.desired) {
     if (!covers(input, o.desired.input) || !covers(task.options ?? {}, o.desired.options)) problems.push('Los grupos o límites de Apify no coinciden con los de Renta Segura.')
-    if (schedules.length === 1 && !scheduleMatches(schedules[0], o.desired)) problems.push('El horario de Apify no coincide con el de Renta Segura.')
   }
   return problems
 }

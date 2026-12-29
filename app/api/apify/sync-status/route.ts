@@ -5,7 +5,7 @@ import { fetchTaskRunUsage, loadUsdPerPost, resolveApifyTaskId, saveRunCosts, ty
 import { limitsFromEnv, loadAccount, type ApifyAccount } from '@/lib/apify-sync/accounts'
 import { classifyPostgrestError, SYNC_MIGRATION } from '@/lib/apify-sync/schema-check'
 import { summarizeApifyUsage } from '@/lib/apify-sync/cost'
-import { budgetWarning, createApifyControl, evaluateBudget, intervalMinutesFromCron, launchBlockReason, maxRunCostUsd, remainingUsd } from '@/lib/apify-sync/control'
+import { createApifyControl, evaluateBudget, intervalMinutesFromCron, launchBlockReason, maxRunCostUsd, remainingUsd } from '@/lib/apify-sync/control'
 import { activeGroups, projectVolume } from '@/lib/apify-sync/project'
 import { createControlCenter, isPreview } from '@/lib/apify-sync/server'
 import { gapWarningMs } from '@/lib/sync-gap'
@@ -99,7 +99,7 @@ export async function GET(req: Request) {
   // `string` a propósito: con el literal, postgrest-js infiere tipos demasiado profundos.
   const runColumns: string = `${byAccount ? 'account_id, cost_usd, ' : ''}id, apify_run_id, run_kind, apify_status, status, started_at, finished_at, duration_ms, webhook_deliveries, groups_processed, posts_extracted, posts_new, posts_duplicate, posts_updated, posts_discarded, posts_saved, posts_failed, posts_claimed, posts_processed, posts_deferred, processing_ms, gemini_requests, truncated_groups, recovery_launched, backlog_pending, checkpoint_advanced, processing_skipped_reason, alerts, error_messages`
   const since30d = new Date(Date.now() - 30 * DAY_MS).toISOString()
-  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule, budget }, project, apifyUsageRuns, ...queueCounts] = await Promise.all([
+  const [runs, monthRuns, checkpoints, oldestPending, activeRecoveries, { schedule: apifySchedule, budget }, project, apifyUsageRuns, ...queueCounts] = await Promise.all([
     admin
       .from('apify_sync_runs')
       .select(runColumns)
@@ -177,6 +177,9 @@ export async function GET(req: Request) {
   // Un grupo en pausa o eliminado no debe dar avisos.
   const wanted = project && new Set(activeGroups(project).map((g) => g.group_key))
   const volume = project && projectVolume(project)
+  // Con el planificador manda Renta Segura: un plan al día.
+  const planned = project?.config.planner_enabled === true
+  const schedule = planned ? { enabled: true, nextRunAt: null, count: 1, cron: null, intervalMinutes: 1440 } : apifySchedule
   const cps = ((checkpoints.data ?? []) as Array<{ group_key: string }>).filter((c) => !wanted || wanted.has(c.group_key)) as Array<{ group_key: string; needs_recovery: boolean; recovery_blocked: boolean; consecutive_errors: number }>
 
   // Estado general
@@ -194,8 +197,9 @@ export async function GET(req: Request) {
     const staleMs = Math.max(2 * 3_600_000, gapWarningMs(recent, schedule?.intervalMinutes))
     if (schedule?.enabled && lastSuccessAge > staleMs) escalate('critico', `Más de ${Math.round(staleMs / 3_600_000)} h sin una extracción exitosa con el Schedule activo`)
     if (recent.slice(0, 3).length === 3 && recent.slice(0, 3).every((r) => r.status === 'failed')) escalate('critico', 'Últimas 3 corridas fallidas')
-    if (cps.some((c) => c.recovery_blocked)) escalate('critico', 'Grupos bloqueados para recuperación automática')
-    if (cps.some((c) => c.needs_recovery)) escalate('atencion', 'Grupos con hueco pendiente de recuperar')
+    // Con un presupuesto fijo se toma una muestra de los grupos muy activos: que quede algo sin leer es lo previsto.
+    if (!planned && cps.some((c) => c.recovery_blocked)) escalate('critico', 'Grupos bloqueados para recuperación automática')
+    if (!planned && cps.some((c) => c.needs_recovery)) escalate('atencion', 'Grupos con hueco pendiente de recuperar')
     if (cps.some((c) => c.consecutive_errors > 0)) escalate('atencion', 'Grupos con errores consecutivos')
     if (queue.pending + queue.processing > backlogThreshold) escalate('atencion', 'Cola por encima del umbral')
     if (queue.error > 0) escalate('atencion', 'Publicaciones con error definitivo')
@@ -222,10 +226,6 @@ export async function GET(req: Request) {
 
   // Después de guardar los costos de Apify, para usar los más recientes.
   const usdPerPost = await loadUsdPerPost(admin)
-  const budgetWarningText = launchBlockReason(account.limits, budget)
-    ? null
-    : budgetWarning({ volume, usdPerPost, budget, intervalMinutes: schedule?.intervalMinutes })
-  if (budgetWarningText && schedule?.enabled) escalate('atencion', 'Las corridas programadas pueden superar el presupuesto')
 
   return NextResponse.json({
     health,
@@ -240,11 +240,11 @@ export async function GET(req: Request) {
       budget,
       volume,
       defaultLimit: project?.config.input.resultsLimit ?? null,
-      defaultGroups: project ? activeGroups(project).filter((g) => g.results_limit === null).length : 0,
+      plannerEnabled: planned,
+      runHour: project?.config.run_hour ?? null,
       usdPerPost,
       maxRunCostUsd: maxRunCostUsd(volume, usdPerPost),
       remainingUsd: remainingUsd(budget),
-      budgetWarning: budgetWarningText,
       launchBlocked: launchBlockReason(account.limits, budget),
       writable: account.ready && process.env.VERCEL_ENV !== 'preview',
     },

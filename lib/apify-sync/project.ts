@@ -1,7 +1,7 @@
 // Configuración de extracción del proyecto. Supabase es la fuente de verdad
-// (apify_extraction_config y fb_groups); la Task y el Schedule de Apify son una
-// copia que se genera desde aquí. Funciones puras, sin red ni base de datos.
-import { cronForInterval, FALLBACK_USD_PER_POST, windowMinutesForInterval, type IntervalHours, type Volume } from './control.ts'
+// (apify_extraction_config y fb_groups); la Task de Apify es una copia que se
+// genera desde aquí. Funciones puras, sin red ni base de datos.
+import { FALLBACK_USD_PER_POST, type Volume } from './control.ts'
 
 export interface ExtractionConfig {
   actor_id: string
@@ -12,6 +12,13 @@ export interface ExtractionConfig {
   timezone: string
   default_budget_usd: number
   version: number
+  /** Renta Segura decide cuándo extraer; Apify no tiene horario propio encendido. */
+  planner_enabled: boolean
+  /** Hora local del plan diario. */
+  run_hour: number
+  exploration_share: number
+  recovery_share: number
+  overhead_usd_per_post: number
   /** Se restauró la copia original de Apify: no sincronizar hasta que lo pida el operador. */
   restored_at: string | null
 }
@@ -21,8 +28,10 @@ export interface FbGroup {
   url: string
   name: string | null
   status: 'active' | 'paused'
-  /** null = el máximo general. */
+  /** Tope propio de publicaciones por corrida; null = lo decide el planificador. */
   results_limit: number | null
+  /** 1 baja, 2 normal, 3 alta. */
+  priority: 1 | 2 | 3
 }
 
 export interface Project {
@@ -30,13 +39,6 @@ export interface Project {
   /** Sin los eliminados. */
   groups: FbGroup[]
 }
-
-/**
- * El Actor aplica un solo máximo por corrida, así que cada máximo distinto es
- * otra corrida del mismo horario. Dos a la vez caben en la memoria (8 GB) de
- * una cuenta gratuita; más se rechazarían al arrancar.
- */
-export const MAX_DISTINCT_LIMITS = 2
 
 /** Enlace de un grupo → su forma única. Null si no es de un grupo de Facebook. */
 export function parseGroupUrl(value: unknown): { key: string; url: string } | null {
@@ -57,11 +59,12 @@ export function parseGroupUrl(value: unknown): { key: string; url: string } | nu
 }
 
 export const activeGroups = (p: Project) => p.groups.filter((g) => g.status === 'active')
-export const groupLimit = (p: Project, g: FbGroup) => g.results_limit ?? p.config.input.resultsLimit
+/** En una extracción manual: el general, sin pasar del tope propio del grupo. */
+export const groupLimit = (p: Project, g: FbGroup) => Math.min(g.results_limit ?? Infinity, p.config.input.resultsLimit)
 
 export type RunInput = Record<string, unknown> & { startUrls: Array<{ url: string }>; resultsLimit: number }
 
-/** Una entrada por corrida: los grupos activos, separados por su máximo. */
+/** Extracción manual: una entrada por corrida, con los grupos activos separados por su máximo. */
 export function runInputs(p: Project, override: Record<string, unknown> = {}): RunInput[] {
   const byLimit = new Map<number, string[]>()
   for (const g of activeGroups(p)) byLimit.set(groupLimit(p, g), [...(byLimit.get(groupLimit(p, g)) ?? []), g.url])
@@ -88,29 +91,14 @@ export function runCapUsd(input: RunInput, usdPerPost = FALLBACK_USD_PER_POST): 
 export interface DesiredState {
   input: RunInput
   options: Record<string, unknown>
-  cron: string
-  timezone: string
-  /** Acciones del Schedule: sin input propio si basta con el de la Task. */
-  overrides: Array<RunInput | null>
 }
 
-/** Lo que Apify debe tener. Null si no hay grupos activos: no hay nada que extraer. */
+/** Lo que la Task debe tener. Null si no hay grupos activos: no hay nada que extraer. */
 export function desiredState(p: Project): DesiredState | null {
-  const inputs = runInputs(p)
-  if (inputs.length === 0) return null
-  return {
-    input: inputs[0],
-    options: { ...p.config.task_options, maxTotalChargeUsd: Math.max(...inputs.map((i) => runCapUsd(i))) },
-    cron: p.config.cron,
-    timezone: p.config.timezone,
-    overrides: inputs.length === 1 ? [null] : inputs,
-  }
-}
-
-/** Frecuencia y ventana van siempre juntas: la ventana cubre el intervalo con solape. */
-export function withInterval(c: ExtractionConfig, hours: IntervalHours): Pick<ExtractionConfig, 'cron' | 'input'> {
-  const minute = Number(c.cron.match(/^(\d+) /)?.[1] ?? 0)
-  return { cron: cronForInterval(hours, minute), input: { ...c.input, onlyPostsNewerThan: `${windowMinutesForInterval(hours)} minutes` } }
+  const urls = activeGroups(p).map((g) => g.url).sort()
+  if (urls.length === 0) return null
+  const input: RunInput = { ...p.config.input, startUrls: urls.map((url) => ({ url })) }
+  return { input, options: { ...p.config.task_options, maxTotalChargeUsd: runCapUsd(input) } }
 }
 
 // ---- Esquema oficial del Actor -------------------------------------------

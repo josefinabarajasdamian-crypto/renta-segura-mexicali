@@ -1,16 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
-import { drainQueue } from '@/lib/apify-sync/core'
-import {
-  createApifySource,
-  createGeminiProcessor,
-  createSupabaseSyncStore,
-  resolveApifyTaskId,
-} from '@/lib/apify-sync/adapters'
-import { buildSyncConfig } from '@/lib/apify-sync/config'
-import { createAccountStore, loadAccount } from '@/lib/apify-sync/accounts'
+import { drainPending } from '@/lib/apify-sync/server'
 
 // Procesa la cola de publicaciones ya extraídas (fb_scraped_posts) que
 // siguen pendientes: no vuelve a raspar Facebook (no gasta resultados de
@@ -38,25 +29,7 @@ export async function POST() {
   }
 
   try {
-    // Con la cuenta activa lista también recupera corridas interrumpidas
-    // (re-lee su dataset, sin lanzar extracciones nuevas). Sin él, solo
-    // clasifica la cola.
-    const account = await loadAccount(createAccountStore(supabaseAdmin), 'active').catch(() => null)
-    const apifyToken = account?.token ?? ''
-    const configuredTask = account?.taskId
-    const taskId =
-      apifyToken && configuredTask
-        ? await resolveApifyTaskId(apifyToken, configuredTask).catch(() => '')
-        : ''
-    const stats = await drainQueue(
-      {
-        store: createSupabaseSyncStore(supabaseAdmin, account?.id),
-        apify: createApifySource(apifyToken, taskId),
-        processor: createGeminiProcessor(supabaseAdmin, geminiKey),
-        holder: `manual:${randomUUID()}`,
-      },
-      buildSyncConfig(taskId, startedAt + TIME_BUDGET_MS),
-    )
+    const stats = await drainPending(supabaseAdmin, geminiKey, startedAt + TIME_BUDGET_MS, 'manual')
 
     if (stats.processing_skipped_reason) {
       return NextResponse.json({

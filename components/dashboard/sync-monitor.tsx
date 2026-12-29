@@ -18,6 +18,35 @@ interface DiagLine {
   detail: string
 }
 
+interface ClockStatus {
+  job: boolean
+  test: { sent: string | null; answered: string | null; http: number | null }
+}
+
+// Prueba real del reloj: Supabase Cron → red → Renta Segura → base. No gasta en
+// Apify ni necesita que la extracción esté activa. Tarda hasta un minuto y medio.
+async function testClock(): Promise<DiagLine> {
+  const label = 'Reloj: Supabase Cron → Renta Segura'
+  const read = () => apiFetchJson<ClockStatus>('/api/apify/accounts?clock=1', { timeoutMs: 15_000 })
+  try {
+    const before = (await read()).test.sent
+    await apiFetchJson('/api/apify/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'test_clock' }), timeoutMs: 20_000 })
+    let last: ClockStatus | null = null
+    for (let i = 0; i < 18; i++) {
+      await new Promise((done) => setTimeout(done, 5_000))
+      last = await read()
+      const { sent, answered } = last.test
+      if (sent && sent !== before && answered) {
+        return { label, ok: last.job, detail: last.job ? `llamada de prueba atendida en ${((Date.parse(answered) - Date.parse(sent)) / 1000).toFixed(1)} s, sin tocar Apify` : 'la prueba llegó, pero falta el trabajo de cada hora en Supabase' }
+      }
+    }
+    const sent = last?.test.sent && last.test.sent !== before
+    return { label, ok: false, detail: sent ? `Supabase llamó, pero la app no respondió${last?.test.http ? ` (HTTP ${last.test.http})` : ''}` : 'Supabase Cron no ejecutó la prueba' }
+  } catch (err) {
+    return { label, ok: false, detail: err instanceof ApiError ? err.message : 'no se pudo completar' }
+  }
+}
+
 // Ubica en qué tramo falla un "TypeError: Failed to fetch": navegador→
 // Vercel (/api/health), navegador→Supabase (directo) y, desde el servidor,
 // Vercel→Supabase / Vercel→Apify.
@@ -318,7 +347,9 @@ export function SyncMonitor() {
                 disabled={diagRunning}
                 onClick={async () => {
                   setDiagRunning(true)
-                  setDiag(await runDiagnostics())
+                  const lines = await runDiagnostics()
+                  setDiag([...lines, { label: 'Reloj: Supabase Cron → Renta Segura', ok: true, detail: 'probando; tarda hasta minuto y medio…' }])
+                  setDiag([...lines, await testClock()])
                   setDiagRunning(false)
                 }}
               >
@@ -364,7 +395,6 @@ export function SyncMonitor() {
               <FbGroups checkpoints={data.checkpoints} version={data} onChanged={refresh} />
 
               <ExtractionControls
-                schedule={data.schedule}
                 control={data.control}
                 onChanged={refresh}
               />
@@ -373,15 +403,9 @@ export function SyncMonitor() {
                 <Stat label="Última exitosa" value={formatDate(data.lastSuccessAt)} />
                 <Stat label="Última fallida" value={formatDate(data.lastFailureAt)} alert={Boolean(data.lastFailureAt)} />
                 <Stat
-                  label="Próxima prevista"
-                  value={
-                    data.schedule == null
-                      ? 'No disponible'
-                      : data.schedule.enabled
-                        ? formatDate(data.schedule.nextRunAt)
-                        : 'Schedule inactivo'
-                  }
-                  hint="Según el Schedule de Apify que ejecuta la Task"
+                  label="Extracción"
+                  value={data.control.plannerEnabled ? `Diaria, desde las ${data.control.runHour}:00` : data.schedule?.enabled ? 'Horario de Apify' : 'En pausa'}
+                  hint="El plan del día lo decide Renta Segura según el presupuesto y lo que aporta cada grupo"
                 />
                 <Stat label="Nuevas (24 h)" value={data.last24h.received} hint="Publicaciones nuevas o modificadas recibidas" />
                 <Stat label="Duplicados evitados (24 h)" value={data.last24h.duplicatesAvoided} />
@@ -408,24 +432,9 @@ export function SyncMonitor() {
                       : `Apify no respondió: ${data.apifyCost.extracted30d} resultados × $${data.apifyCost.pricePer1000}/1000. Solo cubre resultados, no cómputo: es un mínimo.`
                   }
                 />
-                <Stat
-                  label="Proyección cada 15 min"
-                  value={
-                    data.apifyCost.real
-                      ? `$${data.apifyCost.real.monthlyUsdAt15min}/mes`
-                      : data.apifyCost.projectedMonthlyUsdAt15min != null
-                        ? `$${data.apifyCost.projectedMonthlyUsdAt15min}/mes`
-                        : '—'
-                  }
-                  hint={
-                    data.apifyCost.real
-                      ? `$${data.apifyCost.real.avgPerRunUsd}/corrida (${data.apifyCost.real.basis}) × 2,880 corridas/mes. Cada hora: $${data.apifyCost.real.monthlyUsdAt60min}/mes. Orientativo.`
-                      : 'Promedio de resultados por corrida × 2,880 corridas/mes (solo resultados, es un mínimo)'
-                  }
-                />
               </div>
 
-              {gapGroups.length > 0 && (
+              {!data.control.plannerEnabled && gapGroups.length > 0 && (
                 <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
                   {gapGroups.length} grupo(s) con hueco o sin extracción exitosa reciente
                   {data.activeRecoveries > 0 ? ` · ${data.activeRecoveries} recuperación(es) en curso` : ''}. Si la

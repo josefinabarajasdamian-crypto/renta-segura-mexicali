@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { ExternalLink, Loader2, Pause, Pencil, Play, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ApiError, apiFetchJson, postWithBudgetConfirm } from '@/lib/client-fetch'
+import { ApiError, apiFetchJson } from '@/lib/client-fetch'
 import type { GroupView } from '@/lib/apify-sync/account-service'
-import { maxMonthlyCostUsd, RESULTS_LIMITS } from '@/lib/apify-sync/control'
+import { RESULTS_LIMITS } from '@/lib/apify-sync/control'
+import type { DailyPlan, Decision } from '@/lib/apify-sync/planner'
 import { cn } from '@/lib/utils'
 
 /** Estado de extracción del grupo (fb_group_checkpoints). */
@@ -24,23 +25,29 @@ export interface GroupCheckpoint {
 interface GroupsResponse {
   groups: GroupView[]
   defaultLimit: number | null
-  usdPerPost: number
-  intervalMinutes: number | null
+  runHour: number | null
+  plan: {
+    status: 'draft' | 'blocked' | 'running' | 'done' | 'stopped'
+    reason: string | null
+    budget: DailyPlan['budget'] | null
+    decisions: Decision[]
+  } | null
   writable: boolean
 }
 
 const field =
   'h-9 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-none ring-ring/40 placeholder:text-muted-foreground focus-visible:ring-2'
 const date = (v: string | null) => (v ? new Date(v).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' }) : '—')
-const usd = (n: number) => `$${n.toFixed(2)}`
+const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`
+const pct = (n: number) => `${Math.round(n * 100)}%`
+const STAGE = { explorando: 'En prueba', rindiendo: 'Rinde', improductivo: 'Aporta poco', redundante: 'Repite a otro' } as const
 const KIND: Record<string, string> = { scheduled: 'Programada', manual: 'Manual', recovery: 'Recuperación' }
 
 function status(g: GroupView, c: GroupCheckpoint | undefined): { text: string; alert?: boolean } {
   if (g.status === 'paused') return { text: 'En pausa' }
   if (!c?.last_success_at) return { text: 'Aún sin extracciones' }
   if (c.consecutive_errors > 0) return { text: `${c.consecutive_errors} error(es) seguidos`, alert: true }
-  if (c.recovery_blocked) return { text: 'Con hueco: usa "Desde"', alert: true }
-  return { text: `Último éxito: ${date(c.last_success_at)}${c.needs_recovery ? ` · hueco desde ${date(c.recovery_from)}` : ''}` }
+  return { text: `Última extracción: ${date(c.last_success_at)}` }
 }
 
 export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: GroupCheckpoint[]; version: unknown; onChanged: () => Promise<void> }) {
@@ -70,9 +77,14 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
     setBusy(key)
     setNotice(null)
     try {
-      const res = await postWithBudgetConfirm<{ ok?: boolean; message: string }>('/api/apify/groups', body, (w) => window.confirm(w), 60_000)
-      setNotice(res ? { ok: res.ok !== false, text: res.message } : { ok: true, text: 'Sin cambios.' })
-      return res !== null
+      const res = await apiFetchJson<{ ok?: boolean; message: string }>('/api/apify/groups', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        timeoutMs: 60_000,
+      })
+      setNotice({ ok: res.ok !== false, text: res.message })
+      return true
     } catch (err) {
       setNotice({ ok: false, text: err instanceof ApiError ? err.message : 'No se pudo completar la operación' })
       return false
@@ -88,11 +100,11 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
   }
 
   const groups = data?.groups ?? []
-  const limit = data?.defaultLimit ?? 0
-  const monthly = (posts: number) =>
-    data?.intervalMinutes ? maxMonthlyCostUsd({ groups: 1, runs: 1, maxPosts: posts }, data.intervalMinutes, data.usdPerPost) : null
-  const extra = monthly(limit)
-  const total = groups.reduce((n, g) => n + (g.status === 'active' ? (g.monthlyUsd ?? 0) : 0), 0)
+  const plan = data?.plan ?? null
+  const sum = (pick: (g: GroupView) => number) => groups.reduce((n, g) => n + pick(g), 0)
+  const paid = sum((g) => g.performance?.extracted ?? 0)
+  const useful = sum((g) => g.performance?.useful ?? 0)
+  const spent = sum((g) => (g.usdPerUseful ?? 0) * (g.performance?.useful ?? 0))
   const locked = busy !== null || !data?.writable
   const titles = new Map(checkpoints.map((c) => [c.group_key, c]))
   const title = (g: GroupView) => g.name ?? titles.get(g.group_key)?.group_title ?? g.group_key.slice(2)
@@ -107,7 +119,6 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
     <div className="space-y-3 text-xs">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="font-semibold uppercase tracking-wide text-muted-foreground">Grupos de Facebook</h3>
-        {total > 0 && <span className="text-muted-foreground">Todos los activos: hasta {usd(total)}/mes</span>}
       </div>
 
       <form onSubmit={add} className="flex flex-wrap items-center gap-2">
@@ -125,13 +136,43 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
           {busy === 'add' ? <Loader2 className="size-3.5 animate-spin" /> : <Plus className="size-3.5" />}
           Agregar grupo
         </Button>
-        {url.trim() && extra !== null && (
+        {url.trim() && (
           <p className="w-full text-muted-foreground">
-            Este grupo sumaría hasta {usd(extra)}/mes ({limit} publicaciones por corrida). Total: hasta {usd(total + extra)}/mes.
+            No sube tu gasto: comparte el presupuesto. Empezará con una muestra de hasta {plan?.budget ? Math.max(3, plan.budget.exploration) : 3} publicaciones
+            al día.
           </p>
         )}
       </form>
 
+      {plan && (
+        <div className="space-y-1 rounded-xl bg-muted/50 p-3">
+          <p className="font-semibold text-foreground">
+            {plan.status === 'draft' ? 'Próximo plan' : plan.status === 'blocked' ? 'Sin plan' : 'Plan de hoy'}
+            {plan.budget && `: ${plan.decisions.reduce((n, d) => n + d.posts, 0)} publicaciones, hasta ${usd(plan.budget.estimatedUsd)}`}
+          </p>
+          {plan.budget && (
+            <p className="text-muted-foreground">
+              Quedan {usd(plan.budget.leftUsd)} para {plan.budget.daysLeft} día(s): {usd(plan.budget.todayUsd)} por día.
+            </p>
+          )}
+          {plan.reason && <p className="text-destructive">{plan.reason}</p>}
+        </div>
+      )}
+      {paid > 0 && (
+        <dl className="grid grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-4">
+          {[
+            ['Propiedades útiles (30 días)', String(useful)],
+            ['Costo por propiedad', useful > 0 ? usd(spent / useful) : '—'],
+            ['Aprovechamiento', pct(useful / paid)],
+            ['Pagadas y repetidas', String(sum((g) => (g.performance?.repeated ?? 0) + (g.performance?.duplicates ?? 0)))],
+          ].map(([k, v]) => (
+            <div key={k}>
+              <dt className="text-muted-foreground">{k}</dt>
+              <dd className="font-semibold tabular-nums text-foreground">{v}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
       {error && <p className="text-destructive">{error}</p>}
       {notice && (
         <p role="status" className={notice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-destructive'}>
@@ -145,6 +186,8 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
         {groups.map((g) => {
           const state = status(g, titles.get(g.group_key))
           const h = g.history
+          const perf = g.performance
+          const today = plan?.decisions.find((d) => d.group_key === g.group_key)
           return (
             <li key={g.group_key} className={cn('space-y-2 p-3', g.status === 'paused' && 'bg-muted/40')}>
               {editing?.key === g.group_key ? (
@@ -180,14 +223,47 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
               )}
               <p className={state.alert ? 'text-destructive' : 'text-muted-foreground'} title={titles.get(g.group_key)?.last_error ?? undefined}>
                 {state.text}
-                {g.status === 'active' && g.monthlyUsd !== null && ` · hasta ${usd(g.monthlyUsd)}/mes`}
               </p>
+              {perf && perf.extracted > 0 && (
+                <p className="text-foreground">
+                  <span className="font-semibold">{perf.useful} propiedades</span> de {perf.extracted} publicaciones ({pct(perf.useful / perf.extracted)})
+                  {g.usdPerUseful !== null && ` · ${usd(g.usdPerUseful)} cada una`}
+                </p>
+              )}
+              {today && g.status === 'active' && (
+                <p className="text-muted-foreground">
+                  <span
+                    className={cn(
+                      'font-medium',
+                      today.stage === 'improductivo' || today.stage === 'redundante' ? 'text-amber-700 dark:text-amber-400' : 'text-foreground',
+                    )}
+                  >
+                    {STAGE[today.stage]}
+                  </span>
+                  {' · '}
+                  {today.posts > 0 ? `${today.posts} en el plan` : 'hoy descansa'} · {today.why}
+                  {today.saturated && ' · publica más de lo que cabe en el presupuesto'}
+                </p>
+              )}
               {repeated(g) && (
                 <p className="text-amber-700 dark:text-amber-400">
                   Parece el mismo grupo que otro de la lista, con un enlace distinto. Pausa uno para no pagar doble.
                 </p>
               )}
               <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-muted-foreground">
+                  Prioridad
+                  <select
+                    className="rounded-lg border border-border bg-background px-2 py-1 text-foreground"
+                    value={g.priority}
+                    disabled={locked}
+                    onChange={(e) => send(g.group_key, { action: 'update', key: g.group_key, priority: Number(e.target.value) })}
+                  >
+                    <option value={3}>alta</option>
+                    <option value={2}>normal</option>
+                    <option value={1}>baja</option>
+                  </select>
+                </label>
                 <label className="flex items-center gap-1.5 text-muted-foreground">
                   Máximo
                   <select
@@ -196,7 +272,7 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
                     disabled={locked}
                     onChange={(e) => send(g.group_key, { action: 'update', key: g.group_key, limit: e.target.value === '' ? null : Number(e.target.value) })}
                   >
-                    <option value="">general ({limit})</option>
+                    <option value="">automático</option>
                     {[...new Set([...RESULTS_LIMITS, ...(g.results_limit === null ? [] : [g.results_limit])])]
                       .sort((a, b) => a - b)
                       .map((n) => (
@@ -252,6 +328,13 @@ export function FbGroups({ checkpoints, version, onChanged }: { checkpoints: Gro
                     Historial: {h.posts_total} publicaciones, {h.saved_total} guardadas
                   </summary>
                   <div className="mt-2 space-y-2">
+                    {perf && perf.useful > 0 && (
+                      <p className="text-muted-foreground">
+                        {perf.zones} zonas · llegan {perf.freshness_hours === null ? '—' : `${perf.freshness_hours} h`} después de publicarse ·{' '}
+                        {perf.unique_posts} únicas, {perf.duplicates + perf.repeated} repetidas · {perf.demands} solicitudes
+                        {perf.posts_per_day !== null && ` · publica unas ${Math.round(perf.posts_per_day)} al día`}
+                      </p>
+                    )}
                     {h.runs_30d > 0 && (
                       <p className="text-muted-foreground">
                         Últimos 30 días: {h.runs_30d} corridas, {h.extracted_30d} extraídas, {h.new_30d} nuevas
