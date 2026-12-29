@@ -21,7 +21,10 @@
 //      presupuesto de tiempo. Lo que no alcanza queda pendiente.
 //   8. Recupera corridas interrumpidas (status 'running' abandonado).
 import { createHash } from 'node:crypto'
-import type { ApifyPost } from '../apify-processing'
+import type { ApifyPost, Decision, PostContext, PostOutcome } from '../apify-processing'
+import { CLASSIFIER_VERSION, normalizeText } from './post-content.ts'
+
+export { normalizeText }
 
 // ------------------------------------------------------------------
 // Tipos
@@ -66,7 +69,13 @@ export interface ClaimedPost {
   attempts: number
   group_key: string | null
   import_batch_id: string | null
+  /** Decisión anterior, si se está volviendo a evaluar. */
+  decision?: StoredDecision | null
+  rescued_images?: string[] | null
 }
+
+/** Se guarda en fb_scraped_posts.decision. `version`: reglas y prompt con los que se decidió. */
+export type StoredDecision = Partial<Decision> & { version?: number; recovered?: boolean; forced?: boolean }
 
 export type CompletionResult =
   | 'saved'
@@ -76,6 +85,8 @@ export type CompletionResult =
   | 'needs_manual_review'
   | 'deferred'
   | 'retry'
+  /** Gemini sin capacidad: vuelve a la cola sin gastar un intento. */
+  | 'saturated'
 
 export interface Completion {
   id: string
@@ -86,6 +97,8 @@ export interface Completion {
   duplicate_of?: string
   target_table?: 'properties' | 'demands'
   target_id?: string
+  decision?: StoredDecision
+  rescued_images?: string[]
 }
 
 export interface GroupProgress {
@@ -211,11 +224,7 @@ export interface ApifySource {
   launchRun(input: Record<string, unknown>, requestId: string): Promise<{ id: string } | { unknown: true }>
 }
 
-export type ProcessOutcome =
-  | { status: 'saved'; table: 'properties' | 'demands'; id: string | null }
-  | { status: 'updated'; table: 'properties' | 'demands'; id: string }
-  | { status: 'duplicate' | 'ignored' | 'deferred' | 'stale_target' }
-  | { status: 'error'; error: string }
+export type ProcessOutcome = PostOutcome
 
 export interface PostProcessor {
   process(
@@ -224,6 +233,7 @@ export interface PostProcessor {
     batchIds: Map<ScrapedPost, string>,
     deadlineMs: number,
     sourceKeys: Map<ScrapedPost, string>,
+    contexts: Map<ScrapedPost, PostContext>,
   ): Promise<{ outcomes: Map<ScrapedPost, ProcessOutcome>; geminiRequests: number }>
 }
 
@@ -339,19 +349,6 @@ export function extractFacebookPostId(post: ScrapedPost): string | null {
   return null
 }
 
-export function normalizeText(text: string | undefined | null): string {
-  if (!text) return ''
-  return text
-    .normalize('NFKD')
-    .replace(/\p{M}/gu, '')
-    .replace(/[​-‍﻿]/g, '')
-    .toLowerCase()
-    .replace(/https?:\/\/\S+/g, ' ')
-    .replace(/[^\p{L}\p{N}$]+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
 export function getAuthorId(post: ScrapedPost): string | null {
   if (post.user && typeof post.user === 'object' && typeof post.user.id === 'string') return post.user.id
   return null
@@ -359,6 +356,7 @@ export function getAuthorId(post: ScrapedPost): string | null {
 
 /**
  * Huella del ANUNCIO (no del post): mismo autor + mismo texto normalizado.
+ * Una compartida sin comentario se identifica por la publicación original.
  * Sirve para detectar el mismo anuncio publicado en varios grupos. Es
  * coincidencia EXACTA tras normalizar — textos "parecidos" de anuncios
  * distintos nunca colisionan. Textos cortos sin autor no generan huella
@@ -366,6 +364,7 @@ export function getAuthorId(post: ScrapedPost): string | null {
  */
 export function computeFingerprint(post: ScrapedPost): string | null {
   const norm = normalizeText(post.text)
+  if (!norm && post.sharedPost?.url) return sha256(`s:${post.sharedPost.url.split('?')[0]}`)
   const author = getAuthorId(post)
   if (author && norm.length >= 30) return sha256(`a:${author}|${norm}`)
   if (!author && norm.length >= 120) return sha256(`t:${norm}`)
@@ -386,7 +385,9 @@ export function computeContentHash(post: ScrapedPost): string {
     : []
   const photoKey = photos.length > 0 ? photos.join(',') : `n${Array.isArray(post.attachments) ? post.attachments.length : 0}`
   return sha256(
-    JSON.stringify([normalizeText(post.text), normalizeText(post.title), normalizeText(post.price), photoKey]),
+    // Lo compartido solo cuenta si no hay texto propio: agregarlo siempre cambiaría el
+    // hash de todo lo ya procesado y lo mandaría otra vez a la IA.
+    JSON.stringify([normalizeText(post.text) || normalizeText(post.sharedPost?.text), normalizeText(post.title), normalizeText(post.price), photoKey]),
   )
 }
 
@@ -909,13 +910,14 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
     const targetsForProcessor = new Map<ScrapedPost, { table: 'properties' | 'demands'; id: string }>()
     const batchIds = new Map<ScrapedPost, string>()
     const sourceKeys = new Map<ScrapedPost, string>()
+    const contexts = new Map<ScrapedPost, PostContext>()
     const seenFingerprints = new Map<string, string>()
 
     for (const c of claimed) {
       if (!c.is_update && c.fingerprint) {
         const prior = matches.get(c.fingerprint)
         if (prior) {
-          complete({ id: c.id, claimed_hash: c.content_hash, result: 'duplicate', duplicate_of: prior })
+          complete({ id: c.id, claimed_hash: c.content_hash, result: 'duplicate', duplicate_of: prior, decision: { by: 'regla', reason: 'repetida', detail: 'mismo autor y texto', version: CLASSIFIER_VERSION } })
           stats.posts_duplicate++
           continue
         }
@@ -932,7 +934,7 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
         const state = targetStates.get(c.target_id)
         if (state === 'approved') {
           // Ya publicado por el operador: no se sobrescribe automáticamente.
-          complete({ id: c.id, claimed_hash: c.content_hash, result: 'needs_manual_review' })
+          complete({ id: c.id, claimed_hash: c.content_hash, result: 'needs_manual_review', decision: { by: 'regla', reason: 'ya_publicada', property_id: c.target_id, version: CLASSIFIER_VERSION } })
           continue
         }
         if (state === 'review') targetsForProcessor.set(c.raw, { table: c.target_table, id: c.target_id })
@@ -941,6 +943,9 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
       toProcess.push(c.raw)
       byPost.set(c.raw, c)
       sourceKeys.set(c.raw, c.dedup_key)
+      if (c.decision?.recovered || c.decision?.forced || c.rescued_images?.length) {
+        contexts.set(c.raw, { recovered: c.decision?.recovered, forced: c.decision?.forced, images: c.rescued_images ?? undefined })
+      }
       if (c.import_batch_id) batchIds.set(c.raw, c.import_batch_id)
     }
 
@@ -951,12 +956,17 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
         batchIds,
         config.processingDeadlineMs,
         sourceKeys,
+        contexts,
       )
       stats.gemini_requests += geminiRequests
       for (const post of toProcess) {
         const c = byPost.get(post) as ClaimedPost
         const o = outcomes.get(post) ?? { status: 'deferred' as const }
-        const base = { id: c.id, claimed_hash: c.content_hash }
+        const base = {
+          id: c.id,
+          claimed_hash: c.content_hash,
+          ...('decision' in o && o.decision ? { decision: { ...o.decision, version: CLASSIFIER_VERSION, ...(c.decision?.recovered ? { recovered: true } : {}) } } : {}),
+        }
         switch (o.status) {
           case 'saved':
             stats.posts_saved++
@@ -973,6 +983,13 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
             stats.posts_discarded++
             complete({ ...base, result: 'ignored' })
             break
+          case 'review':
+            complete({ ...base, result: 'needs_manual_review', rescued_images: o.images })
+            break
+          case 'saturated':
+            if (!stats.error_messages.includes(o.error)) stats.error_messages.push(o.error)
+            complete({ ...base, result: 'saturated', error: o.error, retry_in_seconds: o.retryInSeconds })
+            break
           case 'stale_target':
             complete({ ...base, result: 'needs_manual_review' })
             break
@@ -988,8 +1005,8 @@ async function processQueue(deps: SyncDeps, config: SyncConfig, stats: RunStats)
       }
     }
 
-    stats.posts_deferred = completions.filter((c) => c.result === 'deferred').length
-    stats.posts_processed = completions.filter((c) => c.result !== 'deferred' && c.result !== 'retry').length
+    stats.posts_deferred = completions.filter((c) => c.result === 'deferred' || c.result === 'saturated').length
+    stats.posts_processed = completions.filter((c) => !['deferred', 'retry', 'saturated'].includes(c.result)).length
     await withRetry(() => store.complete(holder, completions, config.maxAttempts))
   } finally {
     stats.processing_ms = now() - t0

@@ -1,8 +1,10 @@
 // Implementaciones reales de las interfaces de core.ts (Supabase, Apify,
 // Gemini). Solo servidor: usan service_role y APIFY_TOKEN.
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
+import { processApifyPosts, type ApifyPost, type PostContext } from '@/lib/apify-processing'
+import { PUBLIC_LISTING_DAYS } from '@/lib/listing-expiry'
 import type { ApifyRunUsage } from './cost'
+import { DEFAULT_DAILY_LIMIT, type GeminiQuota } from './gemini'
 import type { LaunchRequests } from './launch'
 import type { LedgerStore } from './ledger'
 import type { PlanRow, PlanStore } from './planner-service'
@@ -120,6 +122,8 @@ export function createSupabaseSyncStore(admin: SupabaseClient, accountId: string
         .select('id, fingerprint')
         .in('fingerprint', [...new Set(fingerprints)])
         .in('status', ['saved', 'updated', 'ignored', 'duplicate', 'needs_manual_review'])
+        // Si el mismo anuncio reaparece cuando el anterior ya venció, se vuelve a evaluar.
+        .gte('first_seen_at', new Date(Date.now() - PUBLIC_LISTING_DAYS * 86_400_000).toISOString())
         .not('id', 'in', `(${excludeIds.join(',')})`)
       if (error) fail('fb_scraped_posts (huellas)', error)
       const map = new Map<string, string>()
@@ -515,13 +519,37 @@ export function createApifySource(token: string, taskId: string, launchRun?: Api
 // Clasificación: reutiliza processApifyPosts (Gemini + inserción).
 // ------------------------------------------------------------------
 
+/** Cuenta y freno de Gemini, compartidos por todas las instancias. */
+export function createGeminiQuota(admin: SupabaseClient): GeminiQuota {
+  const configured = Number(process.env.GEMINI_DAILY_LIMIT)
+  const limit = Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : DEFAULT_DAILY_LIMIT
+  return {
+    async take() {
+      const { data, error } = await admin.rpc('take_gemini_request', { p_daily_limit: limit })
+      if (error) fail('take_gemini_request', error)
+      const r = data as { ok: boolean; why: 'limite_diario' | 'pausa' | null; wait_seconds: number }
+      return r.ok ? { ok: true } : { ok: false, why: r.why ?? 'pausa', waitSeconds: r.wait_seconds }
+    },
+    async pause(seconds) {
+      const { data, error } = await admin.rpc('pause_gemini', { p_seconds: seconds })
+      if (error) fail('pause_gemini', error)
+      return Number(data)
+    },
+    async succeeded() {
+      const { error } = await admin.rpc('gemini_succeeded')
+      if (error) fail('gemini_succeeded', error)
+    },
+  }
+}
+
 export function createGeminiProcessor(admin: SupabaseClient, geminiKey: string): PostProcessor {
   return {
-    async process(posts, updateTargets, batchIds, deadlineMs, sourceKeys) {
-      const result = await processApifyPosts(posts as ApifyPost[], null, admin, geminiKey, {
+    async process(posts, updateTargets, batchIds, deadlineMs, sourceKeys, contexts) {
+      const result = await processApifyPosts(posts as ApifyPost[], admin, geminiKey, createGeminiQuota(admin), {
         deadlineMs,
         batchIds: batchIds as Map<ApifyPost, string>,
         sourceKeys: sourceKeys as Map<ApifyPost, string>,
+        contexts: contexts as Map<ApifyPost, PostContext>,
         updateTargets: updateTargets as Map<ApifyPost, { table: 'properties' | 'demands'; id: string }>,
       })
       return { outcomes: result.outcomes, geminiRequests: result.geminiRequests }

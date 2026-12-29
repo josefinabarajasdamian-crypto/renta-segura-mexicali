@@ -42,6 +42,9 @@ export async function POST() {
     const backlog = stats.backlog_pending ?? 0
     let message = `${stats.posts_saved} guardada(s) como borrador, ${stats.posts_duplicate} duplicada(s), ${stats.posts_discarded} descartada(s)`
     if (stats.posts_failed > 0) message += `, ${stats.posts_failed} con error (se reintentarán)`
+    // La causa se dice en claro: no es un fallo de las publicaciones ni se pierde nada.
+    const waiting = stats.error_messages.find((e) => /^(Gemini|Límite)/.test(e))
+    if (waiting) message += `. ${waiting}: lo pendiente espera su turno y se conserva`
     message += backlog > 0 ? `. Quedan ${backlog} pendiente(s).` : '. Cola vacía.'
 
     return NextResponse.json({ success: true, message, ...stats })

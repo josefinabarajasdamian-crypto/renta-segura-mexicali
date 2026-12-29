@@ -1,7 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
-import { processApifyPosts, summarizeProcessResult, type ApifyPost } from '@/lib/apify-processing'
+import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
 import { runIncrementalSync } from '@/lib/apify-sync/core'
 import {
   createApifySource,
@@ -10,6 +10,7 @@ import {
   fetchTaskRunUsage,
   resolveApifyTaskId,
   saveRunCosts,
+  createGeminiQuota,
 } from '@/lib/apify-sync/adapters'
 import { buildSyncConfig, missingWebhookConfig } from '@/lib/apify-sync/config'
 import { createApifyControl, enforceBudget, maxRunCostUsd } from '@/lib/apify-sync/control'
@@ -170,18 +171,15 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: true, message: 'No hay publicaciones que procesar', saved: 0 })
   }
   try {
-    const result = await processApifyPosts(posts.slice(0, 20), null, supabaseAdmin, geminiKey, {
+    const result = await processApifyPosts(posts.slice(0, 20), supabaseAdmin, geminiKey, createGeminiQuota(supabaseAdmin), {
       deadlineMs: Date.now() + TIME_BUDGET_MS,
     })
-    const remaining = Math.max(posts.length - result.attempted, 0)
+    const outcomes: Record<string, number> = {}
+    for (const o of result.outcomes.values()) outcomes[o.status] = (outcomes[o.status] ?? 0) + 1
     return NextResponse.json({
       success: true,
-      message: summarizeProcessResult(result, remaining),
-      saved: result.saved,
-      duplicates: result.duplicates,
-      ignored: result.ignored,
-      errors: result.errors,
-      remaining,
+      outcomes,
+      remaining: Math.max(posts.length - 20, 0),
     })
   } catch (error) {
     console.error('Error en webhook de Apify (modo prueba):', error instanceof Error ? error.message : error)
