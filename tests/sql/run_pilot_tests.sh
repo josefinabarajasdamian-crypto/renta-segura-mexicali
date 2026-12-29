@@ -68,4 +68,13 @@ eq "$(q "select count(*) from extraction_run_results(7)")" 0 "solo los días ped
 $P -c "insert into extraction_ticks (token_hash) values ('h')"; q "update extraction_ticks set result='{\"state\":\"terminado\"}' where token_hash='h'"; ok "el servidor anota la respuesta del planificador"
 for r in anon authenticated; do for s in "select * from fb_post_outcomes" "select * from fb_group_performance(1)" "select * from extraction_run_results(1)" "select record_property_review()"; do
   if $P -c "set role $r; $s" >/dev/null 2>&1; then fail "$r pudo: $s"; fi; done; ok "$r sin acceso"; done
+# --- Fin del piloto ---
+W=$M/20261231130000_pilot_window.sql; for _ in 1 2; do $P -f $W 2>/dev/null; done
+E="select end_extraction_pilot()"; on() { $P -Atc "select planner_enabled||'/'||(pilot_ended_at is not null) from apify_extraction_config"; }
+$P -c "update apify_extraction_config set planner_enabled=true"; $P -Atc "$E" >/dev/null; eq "$(on)" "true/false" "sin fechas no pausa nada"
+$P -c "update apify_extraction_config set pilot_from=(now() at time zone timezone)::date-6, pilot_until=(now() at time zone timezone)::date"; $P -Atc "$E" >/dev/null; eq "$(on)" "true/false" "el último día todavía se extrae"
+$P -c "update apify_extraction_config set pilot_until=pilot_until-1"; $P -Atc "$E" >/dev/null; eq "$(on)" "false/true" "al terminar se pausa y queda la fecha"
+if q "insert into import_requests (kind, status) values ('scheduled','launching')" >/dev/null 2>&1; then fail "pausado no debía lanzar"; fi; ok "y la base rechaza nuevas corridas"
+$P -c "update apify_extraction_config set planner_enabled=true"; $P -Atc "$E" >/dev/null; eq "$(on)" "true/true" "si después se decide continuar, no lo vuelve a apagar"
+for r in anon authenticated service_role; do if $P -c "set role $r; $E" >/dev/null 2>&1; then fail "$r pudo cerrar el piloto"; fi; done; ok "solo el reloj lo cierra"
 echo "SQL piloto: todas las pruebas pasaron"

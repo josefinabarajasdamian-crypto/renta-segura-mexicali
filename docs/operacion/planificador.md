@@ -81,6 +81,12 @@ En el panel, «Resultados de los últimos 7 días» (`GET /api/apify/results?day
 
 Los resultados cambian conforme se revisan los borradores: la corrida se mide por lo que acabó dando.
 
+## Piloto
+
+`apify_extraction_config.pilot_from` y `pilot_until` registran el periodo de prueba. Pasado el último día, Supabase Cron pausa la extracción sola (`end_extraction_pilot`) y anota `pilot_ended_at`. Reanudar es una decisión del operador.
+
+Primer piloto: del 29 de diciembre de 2026 al 4 de enero de 2027, dos grupos con prioridad normal, $4 por ciclo, plan a las 7:00 a.m. de Mexicali.
+
 ## Probar el reloj
 
 *Diagnóstico de conexión* hace una prueba real: Supabase Cron ejecuta un trabajo de una sola vez, llama a la app por la red y la app confirma en la base. Tarda hasta minuto y medio, funciona en pausa y no consulta Apify: el pase de prueba no permite otra cosa.
