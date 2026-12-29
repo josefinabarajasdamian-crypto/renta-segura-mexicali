@@ -50,7 +50,7 @@ Se calculan siempre desde las publicaciones, así que lo recuperado suma al grup
 ## Despliegue y reversión
 
 1. Respaldo (`supabase/manual/backup_apify_sync.sql`).
-2. Migración `20261230120000_post_recovery.sql`. **Antes** que el código: sin ella el guardado falla. No cambia ninguna publicación.
+2. Migraciones `20261230120000_post_recovery.sql` y `20261230130000_pause_gemini_where.sql`. **Antes** que el código: sin ella el guardado falla. No cambia ninguna publicación.
 3. Publicar el código. Nada se reclasifica solo.
 4. Recuperar el historial desde el panel cuando se autorice.
 
