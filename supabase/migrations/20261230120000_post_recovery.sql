@@ -220,7 +220,10 @@ language sql stable set search_path = '' as $$
       power(0.5, extract(epoch from now() - s.first_seen_at) / (14 * 86400)) as weight,
       case when row_number() over (partition by p.id order by s.first_seen_at, s.id) = 1
         and not (p.needs_review and 'posible_repetida' = any (p.import_flags)) then p.id end as property_id,
-      (select o.group_key from public.fb_scraped_posts o where o.id = s.duplicate_of) as twin_group
+      -- De quién es copia: otra publicación, o la propiedad con la que coincidió.
+      case when s.status = 'duplicate' then coalesce(
+        (select o.group_key from public.fb_scraped_posts o where o.id = s.duplicate_of),
+        (select o.group_key from public.fb_scraped_posts o where o.target_table = 'properties' and o.target_id::text = s.decision ->> 'property_id' order by o.first_seen_at limit 1)) end as twin_group
     from public.fb_scraped_posts s
     left join public.properties p on s.target_table = 'properties' and p.id = s.target_id
     where s.first_seen_at > now() - make_interval(days => p_days)

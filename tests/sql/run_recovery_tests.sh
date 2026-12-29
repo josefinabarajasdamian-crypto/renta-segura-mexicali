@@ -67,6 +67,10 @@ eq "$(q "select useful||'/'||(score_useful > 1.9) from fb_group_performance(30)"
 eq "$(q "select saved||'/'||posts from apify_account_history()")" "2/4" "el historial de la cuenta incluye lo recuperado"
 eq "$(q "select requeue_fb_scraped_posts(array['$(id 3)']::uuid[])")" 0 "una recuperada ya importada no vuelve a la cola"
 
+$P -c "insert into fb_scraped_posts (dedup_key, content_hash, group_key, raw, status, decision) values ('b1','x','g:b','{}','duplicate', jsonb_build_object('reason','repetida','property_id','$PR'))" -c "insert into fb_groups (group_key, url) values ('g:b','https://www.facebook.com/groups/b')"
+eq "$(q "select cross_duplicates||'/'||duplicates from fb_group_performance(30) where group_key='g:b'")" "1/1" "una propiedad que ya trajo otro grupo cuenta como repetida entre grupos"
+$P -c "delete from fb_scraped_posts where dedup_key='b1'" -c "delete from fb_groups where group_key='g:b'"
+
 # --- Cierre por el operador ---
 $P -c "update fb_scraped_posts set status='needs_manual_review', rescued_images='{https://x/2.jpg}', decision='{\"by\":\"ia\"}' where dedup_key='4'"
 eq "$(q "select resolve_fb_scraped_post('$(id 4)','ignored')")" "{https://x/2.jpg}" "al descartar devuelve las fotos que hay que borrar"
