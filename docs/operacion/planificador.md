@@ -47,13 +47,39 @@ El límite es el menor entre tu tope, el máximo de Apify y el **crédito inclui
 | Aporta poco | Menos de 5 % útil en 60 o más | Una prueba por semana |
 | Repite a otro | Más de 40 % ya venía de otro grupo | Una prueba por semana |
 
-Un grupo que rinde bien pero menos que otro tampoco se abandona: recibe al menos una muestra por semana.
+**Rotación semanal:** ningún grupo conocido pasa más de una semana sin muestra. Primero van los que rinden; de los que aportan poco o repiten a otro, uno por día y solo si el presupuesto del día alcanza para al menos dos muestras. Más pruebas de esos grupos, solo con lo que los demás ya no aprovechan.
+
+**Proyección del ciclo** (`projection.ts`): repite el reparto día por día con un solo saldo para todos los grupos. Por eso la suma siempre cabe en lo que queda; sumar los máximos de escenarios distintos no es válido.
 
 «Publica más de lo que cabe» avisa que del grupo solo se toma una muestra: es lo previsto con un presupuesto fijo, no un error.
 
 ## Indicadores
 
-*Propiedad útil* = nueva y que sigue en el catálogo. Cuenta una sola vez, para el grupo que la trajo primero: las repetidas y las actualizaciones no suman. Por grupo y en total, 30 días: extraídas, únicas, repetidas, útiles, costo por propiedad, aprovechamiento, zonas, horas entre la publicación y su llegada, y última extracción (`fb_group_performance`).
+Todo sale de `fb_post_outcomes`, una fila por publicación pagada con su desenlace:
+
+| Desenlace | Qué es | ¿Útil? | ¿Enseña al planificador? |
+|---|---|---|---|
+| aprobada | La publicó el operador (aunque después se elimine) | sí | sí, entera |
+| potencial | Borrador nuevo sin avisos | sí | en la proporción que se suele aprobar |
+| recuperada | Del historial, por revisar | no | no, hasta aprobarla |
+| en_duda | Posible repetida o anuncio viejo, por revisar | no | no, hasta decidir |
+| repetida, no_sirve, solicitud | | no | sí, en contra |
+| descartada | El operador la eliminó sin publicar | no | sí, en contra; salvo si venía del historial |
+| sin_decidir | En cola o en la bandeja | no | no |
+
+- *Recién publicada al llegar* (`brand_new`): aprobada o potencial, que no salió del historial y tenía menos de 3 días cuando se extrajo.
+- Lo repetido que se vuelve a pagar resta en el aprendizaje.
+- Aprobar o descartar queda registrado en la publicación (`review`, `reviewed_at`) mediante un disparador en `properties`.
+
+## Resultados por día
+
+En el panel, «Resultados de los últimos 7 días» (`GET /api/apify/results?days=7`). Une tres fuentes que ya existían:
+
+- `extraction_plans`: qué se decidió y por qué. Cada grupo conserva el motivo con que se pidió.
+- `extraction_run_results(días)`: por corrida y grupo, extraídas, nuevas, repetidas, repetidas de otro grupo, aprobadas, potenciales, en duda, descartadas, horas hasta llegar y costo.
+- `extraction_ticks.result`: qué respondió el planificador en cada llamada (30 días). Explica también los días sin extracción.
+
+Los resultados cambian conforme se revisan los borradores: la corrida se mide por lo que acabó dando.
 
 ## Probar el reloj
 

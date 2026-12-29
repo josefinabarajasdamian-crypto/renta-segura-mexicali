@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
-import { drainPending } from '@/lib/apify-sync/server'
+import { reviewOldDrafts } from '@/lib/apify-processing'
+import { drainPending, isPreview } from '@/lib/apify-sync/server'
 
 // Procesa la cola de publicaciones ya extraídas (fb_scraped_posts) que
 // siguen pendientes: no vuelve a raspar Facebook (no gasta resultados de
@@ -46,6 +47,13 @@ export async function POST() {
     const waiting = stats.error_messages.find((e) => /^(Gemini|Límite)/.test(e))
     if (waiting) message += `. ${waiting}: lo pendiente espera su turno y se conserva`
     message += backlog > 0 ? `. Quedan ${backlog} pendiente(s).` : '. Cola vacía.'
+
+    // Borradores anteriores a las reglas de repetidas: se comparan una vez y solo se señalan.
+    const drafts = isPreview() ? null : await reviewOldDrafts(supabaseAdmin).catch((err) => {
+      console.error('Error comparando borradores:', err instanceof Error ? err.message : err)
+      return null
+    })
+    if (drafts?.reviewed) message += ` ${drafts.reviewed} borrador(es) anteriores comparados, ${drafts.flagged} con posible repetida.`
 
     return NextResponse.json({ success: true, message, ...stats })
   } catch (error) {

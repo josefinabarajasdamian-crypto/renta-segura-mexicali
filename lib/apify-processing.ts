@@ -401,7 +401,7 @@ async function saveProperty(
 
 async function findDuplicate(
   admin: SupabaseClient,
-  candidate: { phone: string; price: number | null; zone: string | null; bedrooms: number | null; text: string; photos: string[] },
+  candidate: Candidate,
   fetchImage: (url: string) => Promise<FetchedImage | null>,
 ): Promise<(Comparison & { match: ExistingProperty }) | null> {
   const recent = () => admin.from('properties').select(EXISTING_COLUMNS).order('created_at', { ascending: false }).limit(60)
@@ -416,17 +416,61 @@ async function findDuplicate(
     if (error) throw error
     for (const row of (data ?? []) as unknown as ExistingProperty[]) found.set(row.id, { ...row, price: row.price === null ? null : Number(row.price) })
   }
-  const toComparable = (p: ExistingProperty) => ({ ...p, phone: p.whatsapp, text: p.description, photos: p.image_phashes })
-  const candidates = [...found.values()].map(toComparable)
+  return compareWith(admin, candidate, [...found.values()], fetchImage)
+}
+
+type Candidate = { phone: string; price: number | null; zone: string | null; bedrooms: number | null; text: string; photos: string[] }
+
+async function hashStored(images: string[] | null, fetchImage: (url: string) => Promise<FetchedImage | null>): Promise<string[]> {
+  const stored = await fetchAll((images ?? []).filter((u) => u.startsWith('https://')).slice(0, 6), fetchImage)
+  return (await Promise.all(stored.map((i) => perceptualHash(i.buffer)))).filter((h): h is string => h !== null)
+}
+
+async function compareWith(
+  admin: SupabaseClient, candidate: Candidate, existing: ExistingProperty[], fetchImage: (url: string) => Promise<FetchedImage | null>, saveHashes = true,
+): Promise<(Comparison & { match: ExistingProperty }) | null> {
+  const candidates = existing.map((p) => ({ ...p, phone: p.whatsapp, text: p.description, photos: p.image_phashes }))
   // Los anuncios anteriores a esta función no tienen huella de fotos: se calcula solo
   // para los que ya se parecen, y se guarda.
   const pending = candidates.filter((c) => !c.photos?.length && c.images?.length && compareProperties({ ...candidate, photos: null }, c).reasons.length >= 2).slice(0, 3)
   await Promise.all(pending.map(async (c) => {
-    const stored = await fetchAll((c.images ?? []).filter((u) => u.startsWith('https://')).slice(0, 6), fetchImage)
-    c.photos = (await Promise.all(stored.map((i) => perceptualHash(i.buffer)))).filter((h): h is string => h !== null)
-    if (c.photos.length > 0) await admin.from('properties').update({ image_phashes: c.photos }).eq('id', c.id)
+    c.photos = await hashStored(c.images, fetchImage)
+    if (saveHashes && c.photos.length > 0) await admin.from('properties').update({ image_phashes: c.photos }).eq('id', c.id)
   }))
   return strongestMatch(candidate, candidates)
+}
+
+/**
+ * Compara con las reglas actuales los borradores importados antes de que existieran (los
+ * que no tienen huella de fotos). Solo señala: no elimina nada ni toca lo publicado, y
+ * cada borrador se revisa una vez.
+ */
+export async function reviewOldDrafts(admin: SupabaseClient, fetchImage: (url: string) => Promise<FetchedImage | null> = fetchImageBuffer): Promise<{ reviewed: number; flagged: number }> {
+  const drafts = await admin.from('properties').select(`${EXISTING_COLUMNS}, import_flags`).eq('source', 'apify_facebook').eq('needs_review', true).is('image_phashes', null).order('created_at', { ascending: true }).limit(20)
+  if (drafts.error) throw drafts.error
+  const rows = (drafts.data ?? []) as unknown as Array<ExistingProperty & { import_flags: string[] | null }>
+  if (rows.length === 0) return { reviewed: 0, flagged: 0 }
+  const all = await admin.from('properties').select(EXISTING_COLUMNS).order('created_at', { ascending: false }).limit(1000)
+  if (all.error) throw all.error
+  const catalog = ((all.data ?? []) as unknown as ExistingProperty[]).map((p) => ({ ...p, price: p.price === null ? null : Number(p.price) }))
+  let reviewed = 0
+  let flagged = 0
+  for (const draft of rows) {
+    const photos = await hashStored(draft.images, fetchImage)
+    // Tiene fotos pero hoy no se pudieron leer: se intenta la próxima vez.
+    if (photos.length === 0 && draft.images?.length) continue
+    const candidate = { phone: draft.whatsapp ?? '', price: draft.price === null ? null : Number(draft.price), zone: draft.zone, bedrooms: draft.bedrooms, text: draft.description ?? '', photos }
+    // Solo contra lo que llegó antes: así una pareja no se señala mutuamente.
+    const match = await compareWith(admin, candidate, catalog.filter((p) => p.id !== draft.id && p.created_at <= draft.created_at), fetchImage, false)
+    const { error } = await admin.from('properties').update({
+      image_phashes: photos,
+      ...(match ? { import_flags: [...new Set([...(draft.import_flags ?? []), 'posible_repetida'])], possible_duplicate_of: match.match.id } : {}),
+    }).eq('id', draft.id).eq('needs_review', true)
+    if (error) throw error
+    reviewed++
+    if (match) flagged++
+  }
+  return { reviewed, flagged }
 }
 
 async function findSavedBySourceKey(admin: SupabaseClient, keys: string[]): Promise<Map<string, UpdateTarget>> {

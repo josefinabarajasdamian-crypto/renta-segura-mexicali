@@ -353,3 +353,14 @@ test('bajar el tope a mitad del día detiene lo que falta', async () => {
   assert.notEqual(r.state, 'lanzado')
   assert.equal(w.runs.length, 1)
 })
+
+test('la bitácora del plan conserva por qué se pidió cada grupo', async () => {
+  const w = await ready()
+  await w.step()
+  const why = new Map(w.plans[0].decisions.map((d) => [d.group_key, `${d.posts} ${d.why}`]))
+  const first = w.plans[0].batches[0].groups
+  w.finish()
+  assert.equal((await w.step()).state, 'lanzado')
+  for (const k of first) assert.equal(w.plans[0].decisions.filter((d) => d.group_key === k).map((d) => `${d.posts} ${d.why}`)[0], why.get(k))
+  assert.ok(w.plans[0].decisions.every((d) => d.why !== 'ya se pidió hoy'))
+})

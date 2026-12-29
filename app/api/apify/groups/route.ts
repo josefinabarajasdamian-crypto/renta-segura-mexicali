@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { draftPlan, localDate } from '@/lib/apify-sync/planner-service'
+import { projectCycle } from '@/lib/apify-sync/projection'
 import { controlFailure, createControlCenter, isPreview } from '@/lib/apify-sync/server'
 
 // Grupos de Facebook del proyecto (solo operador). Viven en Supabase; cada
@@ -19,7 +20,7 @@ async function todaysPlan(center: ReturnType<typeof createControlCenter>) {
     if (!account?.ready) return null
     const draft = await draftPlan(center.planner, project, account, Date.now())
     return 'plan' in draft
-      ? { status: 'draft', reason: null, budget: draft.plan.budget, decisions: draft.plan.decisions }
+      ? { status: 'draft', reason: null, budget: draft.plan.budget, decisions: draft.plan.decisions, projection: projectCycle(draft.input) }
       : { status: 'blocked', reason: draft.blocked, budget: null, decisions: [] }
   } catch {
     return null
