@@ -25,7 +25,9 @@ $P -c "insert into fb_scraped_posts (dedup_key, content_hash, group_key, raw, st
 $P -c "insert into fb_scraped_posts (dedup_key, content_hash, group_key, raw, status, first_seen_run, posted_at) values ('2','h2','g:a','{\"text\":\"b\"}','ignored','$R', now()-interval '2 hours'),('3','h3','g:a','{\"text\":\"c\"}','ignored','$R', now()-interval '1 hour'),('4','h4','g:a','{\"text\":\"d\"}','ignored','$R', now())"
 BEFORE=$($P -Atc "select md5(string_agg(s.id||status||raw::text||content_hash, '' order by s.id)) from fb_scraped_posts s")
 OLD=$(q "select useful||'/'||extracted||'/'||score_useful from fb_group_performance(30)")
-for _ in 1 2; do $P -f $NEW 2>/dev/null; done; ok "migración aplicada dos veces"
+for _ in 1 2; do $P -f $NEW -f $M/20261230130000_pause_gemini_where.sql 2>/dev/null; done; ok "migración aplicada dos veces"
+# Supabase bloquea por la API los UPDATE y DELETE sin WHERE; aquí no hay esa extensión.
+eq "$($P -Atc "select count(*) from pg_proc p, regexp_split_to_table(p.prosrc, ';') st where p.pronamespace = 'public'::regnamespace and st ~* '^\s*(begin\s+)?(update|delete from)\s+public\.' and st !~* '\mwhere\M'")" 0 "ninguna función modifica una tabla sin WHERE"
 eq "$($P -Atc "select md5(string_agg(s.id||status||raw::text||content_hash, '' order by s.id)) from fb_scraped_posts s")" "$BEFORE" "la migración no cambia ninguna publicación"
 eq "$(q "select useful||'/'||extracted||'/'||score_useful from fb_group_performance(30)")" "$OLD" "ni las estadísticas de lo ya decidido"
 
