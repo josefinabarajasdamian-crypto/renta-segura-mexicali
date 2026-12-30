@@ -35,11 +35,12 @@ Diez tarjetas por tanda, con todas las fotos y tres respuestas a «¿la publicar
 
 Para no esperar a que lleguen anuncios nuevos, también se evalúan los ya decididos, sobre una **copia** fuera de Supabase y de Vercel. Los originales no se tocan.
 
-- `lib/publication/history.ts` calcula qué habría recomendado el sistema el día que llegó cada uno: con esa fecha, los avisos de ese día y solo el catálogo que ya existía.
-- Quedan fuera los que no se pueden juzgar igual que entonces: sin publicación original, con fotos que no se conservaron o con un precio que no aparece en el texto original. También los que ya se habían comentado con el operador diciéndole la recomendación.
+- `lib/publication/history.ts` reconstruye cada anuncio **desde la publicación original**: descripción, contacto, fecha y avisos de ese día. Del borrador solo se aceptan el precio y la colonia que aparecen en ella; las recámaras sin respaldo se tratan como desconocidas. Así, una corrección hecha al aprobar no mejora el resultado.
+- Se compara solo con lo que ya había llegado. Si dos parecidos llegaron a la vez, ninguno se recomienda.
+- Se evalúan, pero no cuentan en la precisión, los que perdieron sus fotos, los que no tienen huella de fotos y los que tienen un precio o una colonia sin respaldo. **La evaluación humana se conserva siempre**: si después se consigue la huella, el caso empieza a contar sin repetirla.
+- Quedan fuera los que ya se habían comentado con el operador diciéndole la recomendación.
 - Se cargan con `import_evaluations`, solo por mantenimiento, con origen `historica` o `descartada`. Las históricas cuentan en la precisión, una por propiedad; si la misma tiene una evaluación actual, vale la actual.
 - **Descartadas:** publicaciones que no llegaron a borrador. Dicen si el clasificador tira rentas válidas; no entran en la precisión.
-- Límite: título, colonia y recámaras son los guardados hoy; si se corrigieron al aprobar, no se sabe cómo llegaron.
 
 ## Cómo se mide la precisión
 

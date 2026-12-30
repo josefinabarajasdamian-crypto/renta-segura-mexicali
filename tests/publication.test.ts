@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { evaluateListing, REASONS, RULES_VERSION, type Listing, type Reason } from '../lib/publication/quality.ts'
-import { evaluateAsImported, unusableReason, type ImportedPost } from '../lib/publication/history.ts'
+import { asImported, evaluateAsImported, type ImportedPost } from '../lib/publication/history.ts'
 import { afterClassification, CARDS_PER_BATCH, MAX_AUTO_PER_RUN, reviewDrafts, saveEvaluations } from '../lib/publication/service.ts'
 
 const NOW = Date.parse('2026-12-29T18:00:00Z')
@@ -177,23 +177,41 @@ test('lee más de 1000 propiedades: la repetida puede estar al final', async () 
   assert.equal(r.exceptions.find((i) => i.id === 'a')?.twin, 'gemela')
 })
 
-const post = (over: Partial<ImportedPost> = {}): ImportedPost => ({ raw: { text: `${good.description} Renta $12,000`, attachments: [{ image: { uri: 'https://x/1.jpg' } }] }, posted_at: '2026-12-09T10:00:00Z', first_seen_at: '2026-12-09T12:00:00Z', recovered: false, ...over })
+const original = `Casa en renta en Las Palmas con dos recámaras, baño completo, cocina equipada, minisplits, cochera para dos autos y patio trasero amplio. Cerca de escuelas y plazas. Renta $12,000. Informes 686 555 0101`
+const post = (over: Partial<ImportedPost> = {}, raw: Record<string, unknown> = {}): ImportedPost => ({
+  raw: { text: original, url: 'https://www.facebook.com/groups/1/permalink/2/', attachments: [{ image: { uri: 'https://x/1.jpg' } }], ...raw }, posted_at: '2026-12-09T10:00:00Z', first_seen_at: '2026-12-09T12:00:00Z', recovered: false, ...over,
+})
 const old = { ...good, posted_at: '2026-12-09T10:00:00Z', created_at: '2026-12-09T12:05:00Z' }
+const other = (over: Record<string, unknown> = {}) => ({ ...old, id: 'b', description: original, arrived_at: '2026-12-08T00:00:00Z', ...over })
+const past = (p: Partial<Listing> = {}, o: ImportedPost = post(), catalog: ReturnType<typeof other>[] = []) => evaluateAsImported(asImported({ ...old, ...p }, o).listing, o, catalog)
 
 test('el historial se evalúa como el día que llegó', () => {
   assert.equal(evaluateListing(old, [old], { now: NOW }).ready, false, 'hoy ya es antigua')
-  assert.equal(evaluateAsImported({ ...old, import_flags: ['posible_repetida'] }, post(), [old]).ready, true, 'los avisos puestos después no cuentan')
-  assert.deepEqual(evaluateAsImported(old, post({ recovered: true }), [old]).reasons, ['recuperada'])
-  const twin = { ...old, id: 'b' }
-  assert.equal(evaluateAsImported(old, post(), [old, twin]).ready, true, 'una repetida que llegó después no existía')
-  assert.deepEqual(evaluateAsImported(old, post(), [old, { ...twin, created_at: '2026-12-08T00:00:00Z' }]).reasons, ['posible_repetida'])
+  assert.equal(past({ import_flags: ['posible_repetida'] }).ready, true, 'los avisos puestos después no cuentan')
+  assert.deepEqual(past({}, post({ recovered: true })).reasons, ['recuperada'])
+  assert.deepEqual(past({}, post(), [other()]).reasons, ['posible_repetida'])
+  assert.equal(past({}, post(), [other({ arrived_at: '2026-12-10T00:00:00Z' })]).ready, true, 'una repetida que llegó después no existía')
+  assert.equal(past({}, post(), [other({ arrived_at: '2026-12-09T12:00:00Z' })]).ready, false, 'si llegaron a la vez, ante la duda no se recomienda')
 })
 
-test('no se mide con anuncios que perdieron sus fotos o cambiaron de precio', () => {
-  assert.equal(unusableReason(old, post()), null)
-  assert.equal(unusableReason({ ...old, images: [] }, post()), 'fotos_perdidas')
-  assert.equal(unusableReason({ ...old, images: [] }, post({ raw: { text: 'Renta $12,000' } })), null, 'llegó sin fotos')
-  assert.equal(unusableReason({ ...old, price: 11000 }, post()), 'precio_modificado')
-  for (const text of ['Renta 12 mil', 'Renta $12,000.00', 'Renta 𝟏𝟐,𝟎𝟎𝟎']) assert.equal(unusableReason(old, post({ raw: { text } })), null, text)
-  assert.equal(unusableReason({ ...old, price: null }, post({ raw: { text: 'Se renta' } })), null)
+test('una corrección posterior no mejora el resultado', () => {
+  const lazy = post({}, { text: 'Renta en Las Palmas $12,000' })
+  assert.equal(past({}, lazy).ready, false, 'la descripción sale del original, no del borrador')
+  assert.deepEqual(past({ title: 'Casa en Las Palmas' }, post({}, { text: `${original} Busco roomie` })).reasons, ['precio_por_persona'], 'limpiar el título no lo esconde')
+  const { listing } = asImported({ ...old, whatsapp: '6860000000', bedrooms: 5, status: 'Rentado', renewed_at: '2027-01-01T00:00:00Z' }, post())
+  assert.deepEqual([listing.whatsapp, listing.bedrooms, listing.status, listing.renewed_at], ['6865550101', null, 'Disponible', null])
+  assert.equal(asImported(old, post()).listing.bedrooms, 2)
+})
+
+test('lo que la publicación original no respalda no cuenta para la precisión', () => {
+  const why = (p: Partial<Listing>, raw: Record<string, unknown> = {}) => asImported({ ...old, ...p }, post({}, raw)).unusable
+  assert.deepEqual(why({}), [])
+  assert.deepEqual(why({ images: [] }), ['fotos_perdidas'])
+  assert.deepEqual(why({ images: [] }, { attachments: [] }), [], 'llegó sin fotos')
+  assert.deepEqual(why({ image_phashes: null }), ['fotos_sin_huella'])
+  assert.deepEqual(why({ price: 11000 }), ['precio_sin_respaldo'])
+  assert.deepEqual(why({ zone: 'Villafontana' }), ['ubicacion_sin_respaldo'])
+  assert.deepEqual(why({ zone: 'Fracc. Las Palmaz' }), [], 'una errata de una letra')
+  assert.deepEqual(why({ zone: 'Portales 3' }, { text: `${original} Portales 5` }), ['ubicacion_sin_respaldo'])
+  for (const text of ['Las Palmas 12 mil', 'Las Palmas $12,000.00', 'Las Palmas 𝟏𝟐,𝟎𝟎𝟎']) assert.deepEqual(why({}, { text }), [], text)
 })
