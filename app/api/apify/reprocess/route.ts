@@ -1,8 +1,9 @@
-import { NextResponse } from 'next/server'
+import { after, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
 import { reviewOldDrafts } from '@/lib/apify-processing'
 import { drainPending, isPreview } from '@/lib/apify-sync/server'
+import { afterClassification } from '@/lib/publication/service'
 
 // Procesa la cola de publicaciones ya extraídas (fb_scraped_posts) que
 // siguen pendientes: no vuelve a raspar Facebook (no gasta resultados de
@@ -55,6 +56,8 @@ export async function POST() {
     })
     if (drafts?.reviewed) message += ` ${drafts.reviewed} borrador(es) anteriores comparados, ${drafts.flagged} con posible repetida.`
 
+    const admin = supabaseAdmin
+    if (!isPreview()) after(() => afterClassification(admin).catch((err) => console.warn('[publicación] sin recomendaciones:', err?.message)))
     return NextResponse.json({ success: true, message, ...stats })
   } catch (error) {
     console.error('Error procesando la cola de Apify:', error instanceof Error ? error.message : error)

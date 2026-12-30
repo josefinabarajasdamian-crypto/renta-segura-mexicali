@@ -48,10 +48,10 @@ export function textSimilarity(a: string | null | undefined, b: string | null | 
 }
 
 const GENERIC = new Set(['mexicali', 'col', 'colonia', 'fracc', 'fraccionamiento', 'residencial', 'priv', 'privada', 'zona', 'del', 'los', 'las'])
-const zoneWords = (z: string | null | undefined) => normalizeText(z).split(' ').filter((w) => (w.length > 2 || /^\d+$/.test(w)) && !GENERIC.has(w)) // "Portales 3" no es "Portales 5"
+export const zoneWords = (z: string | null | undefined) => normalizeText(z).split(' ').filter((w) => (w.length > 2 || /^\d+$/.test(w)) && !GENERIC.has(w)) // "Portales 3" no es "Portales 5"
 
 type Match = 'igual' | 'distinto' | 'desconocido'
-function compareZones(a: Comparable['zone'], b: Comparable['zone']): Match {
+export function compareZones(a: Comparable['zone'], b: Comparable['zone']): Match {
   const x = zoneWords(a); const y = zoneWords(b)
   if (x.length === 0 || y.length === 0) return 'desconocido'
   const [short, long] = x.length <= y.length ? [x, new Set(y)] : [y, new Set(x)]

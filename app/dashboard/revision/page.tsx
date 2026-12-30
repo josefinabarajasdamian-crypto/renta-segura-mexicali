@@ -25,6 +25,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Toast, useToast } from '@/components/ui/toast'
 import { SyncMonitor } from '@/components/dashboard/sync-monitor'
+import { PublicationReview } from '@/components/dashboard/publication-review'
 import { DiscardedPosts } from '@/components/dashboard/discarded-posts'
 import { HiddenProperties } from '@/components/dashboard/hidden-properties'
 import {
@@ -58,6 +59,7 @@ const FLAG_LABEL: Record<string, string> = {
   precio_dudoso: 'Revisa el precio',
   sin_fotos: 'Sin fotos',
   recuperada: 'Recuperada del historial',
+  revertida: 'Retirada del sitio',
 }
 
 function ImportFlags({ property }: { property: Property }) {
@@ -472,9 +474,10 @@ export default function RevisionPage() {
 
   async function handleApproveAllProperties() {
     setBulkBusy('properties')
+    const batchId = crypto.randomUUID()
     const results = await Promise.allSettled(
       clearProperties.map((p) =>
-        approveProperty(p.id, { title: p.title, price: p.price, zone: p.zone }),
+        approveProperty(p.id, { title: p.title, price: p.price, zone: p.zone }, batchId),
       ),
     )
     setBulkBusy(null)
@@ -623,6 +626,7 @@ export default function RevisionPage() {
 
       <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
         <SyncMonitor />
+        <PublicationReview pending={allProperties.length} onNotify={toast.show} />
         {error ? (
           <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border bg-card py-12 text-center text-sm text-muted-foreground">
             <TriangleAlert className="size-5" />

@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { NextResponse } from 'next/server'
+import { after, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { processApifyPosts, type ApifyPost } from '@/lib/apify-processing'
 import { runIncrementalSync } from '@/lib/apify-sync/core'
@@ -16,6 +16,7 @@ import { buildSyncConfig, missingWebhookConfig } from '@/lib/apify-sync/config'
 import { createApifyControl, enforceBudget, maxRunCostUsd } from '@/lib/apify-sync/control'
 import { projectVolume } from '@/lib/apify-sync/project'
 import { createControlCenter, isPreview } from '@/lib/apify-sync/server'
+import { afterClassification } from '@/lib/publication/service'
 import { createAccountStore, loadAccount, type ApifyAccount } from '@/lib/apify-sync/accounts'
 
 export const maxDuration = 60
@@ -131,6 +132,8 @@ export async function POST(req: Request) {
         }
       }
       if (budgetAlert) console.warn('[apify-presupuesto]', budgetAlert)
+      const admin = supabaseAdmin
+      if (!isPreview() && result.posts_saved > 0) after(() => afterClassification(admin).catch((err) => console.warn('[publicación] sin recomendaciones:', err?.message)))
       // 5xx → Apify reenvía el webhook (la ingesta es idempotente).
       return NextResponse.json(
         {
