@@ -72,6 +72,8 @@ eq "$(fin importada "{$A}")$(st importada)" "fpor_comparar/{$B,$C}" "si sus foto
 eq "$(fin importada "{$B,$C}" ya)$(q "select photos_state||'/'||import_flags::text||'/'||(possible_duplicate_of is not null)||'/'||needs_review from properties where title='importada'")" "tlista/{posible_repetida}/true/true" "un borrador recibe el aviso y sigue pendiente"
 eq "$(fin manual "{$A,$B}" ya)$(q "select photos_state||'/'||coalesce(import_flags,'{}')::text||'/'||(possible_duplicate_of is not null)||'/'||needs_review from properties where title='manual'")" "tlista/{}/true/false" "a una publicada solo se le anota la coincidencia"
 eq "$(fin manual "{$A,$B}")" f "ya comparada, no se repite"
+$P -c "update properties set images='{$U/9.jpg}' where title='manual'"; eq "$(st manual)" "por_comparar/{$B}" "si cambian las fotos de una ya comparada, se compara otra vez"
+fin manual "{$B}" >/dev/null
 eq "$(q "select count(*) from properties where title in ('ya','dispar','nunca','sinfotos','manual','importada')")" 6 "no se borró ninguna"
 
 # --- Reloj ---
