@@ -48,6 +48,7 @@ test('cada condición que exige revisión basta por sí sola', () => {
   only({ zone: null }, 'ubicacion_generica')
   only({ images: [], image_phashes: [] }, 'sin_fotos')
   only({ image_phashes: null }, 'fotos_sin_comparar')
+  only({ photos_state: 'pendiente' }, 'fotos_sin_comparar')
   only({ image_phashes: ['0f0f0f0f0f0f0f0f', '0f0f0f0f0f0f0f0e'] }, 'pocas_fotos')
   only({ description: 'Se renta' }, 'descripcion_corta')
   for (const reason of Object.keys(REASONS)) assert.ok(REASONS[reason as Reason])
@@ -71,6 +72,7 @@ test('se compara con todo el catálogo', () => {
   const lookalike = { ...good, id: 'c', whatsapp: '', price: 11000, bedrooms: null, description: 'Rento por dos meses', images: [], image_phashes: null }
   only({}, 'parecida_sin_confirmar', [lookalike])
   assert.equal(run({}, [{ ...lookalike, posted_at: ago(90), created_at: ago(90) }]).ready, true, 'una vencida ya no se ve')
+  only({}, 'parecida_sin_confirmar', [{ ...lookalike, image_phashes: ['aaaaaaaaaaaaaaaa'], photos_state: 'pendiente' }])
   assert.equal(run({}, [{ ...lookalike, bedrooms: 4 }]).ready, true)
   assert.equal(run({}, [{ ...lookalike, zone: 'Portales' }]).ready, true)
 })

@@ -70,7 +70,7 @@ Encendida, corre en el ciclo de cada hora, con un máximo de 10. En el instante 
 ## Límites conocidos
 
 - No mira las imágenes: no detecta una fecha vieja impresa en la foto, un cartel sin fotos reales ni un «próximamente» escrito en la imagen. Un cartel único sí se detiene, por tener menos de 2 fotos.
-- 124 propiedades antiguas no tienen huella de fotos; con ellas solo se comparan datos y texto.
+- Mientras una propiedad no tenga todas sus huellas, con ella solo se comparan datos y texto (ver `huellas-de-fotos.md`).
 
 ## Desplegar
 

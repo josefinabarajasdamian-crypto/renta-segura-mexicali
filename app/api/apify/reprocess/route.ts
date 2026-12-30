@@ -1,7 +1,6 @@
 import { after, NextResponse } from 'next/server'
 import { requireAdmin } from '@/lib/admin-auth'
 import { supabaseAdmin, isSupabaseAdminConfigured } from '@/lib/supabase-admin'
-import { reviewOldDrafts } from '@/lib/apify-processing'
 import { drainPending, isPreview } from '@/lib/apify-sync/server'
 import { afterClassification } from '@/lib/publication/service'
 
@@ -48,13 +47,6 @@ export async function POST() {
     const waiting = stats.error_messages.find((e) => /^(Gemini|Límite)/.test(e))
     if (waiting) message += `. ${waiting}: lo pendiente espera su turno y se conserva`
     message += backlog > 0 ? `. Quedan ${backlog} pendiente(s).` : '. Cola vacía.'
-
-    // Borradores anteriores a las reglas de repetidas: se comparan una vez y solo se señalan.
-    const drafts = isPreview() ? null : await reviewOldDrafts(supabaseAdmin).catch((err) => {
-      console.error('Error comparando borradores:', err instanceof Error ? err.message : err)
-      return null
-    })
-    if (drafts?.reviewed) message += ` ${drafts.reviewed} borrador(es) anteriores comparados, ${drafts.flagged} con posible repetida.`
 
     const admin = supabaseAdmin
     if (!isPreview()) after(() => afterClassification(admin).catch((err) => console.warn('[publicación] sin recomendaciones:', err?.message)))

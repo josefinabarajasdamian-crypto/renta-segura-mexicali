@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { evaluateListing, MIN_SCORE, RULES_VERSION, type Evaluation, type Listing, type Reason } from './quality.ts'
 
-const LISTING_COLUMNS = 'id, title, price, zone, bedrooms, whatsapp, description, images, image_phashes, posted_at, import_flags, source_url, status, created_at, renewed_at, needs_review, source'
+const LISTING_COLUMNS = 'id, title, price, zone, bedrooms, whatsapp, description, images, image_phashes, photos_state, posted_at, import_flags, source_url, status, created_at, renewed_at, needs_review, source'
 /** Tope por ciclo: un error de reglas no puede llenar el sitio de golpe. */
 export const MAX_AUTO_PER_RUN = 10
 export const CARDS_PER_BATCH = 10
