@@ -41,7 +41,7 @@ function Item({ item }: { item: ReviewItem }) {
 const percent = (n: number) => `${Math.floor(n * 100)} %`
 
 function Accuracy({ data }: { data: Review }) {
-  const { evaluations: e, individual, bulk, missedReasons } = data.accuracy
+  const { evaluations: e, individual, bulk, missedReasons, historical, discarded } = data.accuracy
   const { minSample, minPrecision } = data.automatic
   const judged = e.right + e.wrong
   const line = (label: string, s: Score) => s.precision !== null && <p>{label}: coincidió en {s.right} de {s.right + s.wrong}. No cuenta para encenderla.</p>
@@ -53,12 +53,14 @@ function Accuracy({ data }: { data: Review }) {
         {e.precision === null ? 'Todavía sin recomendadas evaluadas.' : `Acertó ${e.right} de ${judged} recomendadas (${percent(e.precision)}).`}{' '}
         {judged < 30 ? `Evaluación inicial: ${judged} de 30.` : `Para poder encenderla: ${judged} de ${minSample} propiedades distintas y ${percent(minPrecision)} o más.`}
       </p>
+      {historical > 0 && <p>{historical} vienen del historial y {judged - historical} son actuales.</p>}
       {e.missed + e.held > 0 && (
         <p>
           De {e.missed + e.held} dudosas que evaluaste, {e.missed} eran válidas y se estarían quedando fuera
           {reasons.length > 0 && ` (${reasons.sort((a, b) => b[1] - a[1]).map(([r, n]) => `${REASONS[r] ?? r}: ${n}`).join('; ')})`}.
         </p>
       )}
+      {discarded.evaluated > 0 && <p>De {discarded.evaluated} descartadas al clasificar que evaluaste, {discarded.valid} sí servían. No cuentan en la precisión.</p>}
       {line('Aprobadas o descartadas una por una', individual)}
       {line('Aprobadas en bloque', bulk)}
     </div>

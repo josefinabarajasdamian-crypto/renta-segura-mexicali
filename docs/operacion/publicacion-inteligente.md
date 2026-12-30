@@ -31,6 +31,16 @@ Diez tarjetas por tanda, con todas las fotos y tres respuestas a «¿la publicar
 - **Mitad recomendadas y mitad dudosas**, empezando por las dudosas más cercanas a pasar. Así se ve qué válidas se están quedando fuera y por qué regla. No es una muestra al azar: sirve para corregir reglas, no para estimar un porcentaje general.
 - Si el anuncio cambió desde que se mostró, esa evaluación no se guarda y la tarjeta vuelve.
 
+## Evaluación del historial
+
+Para no esperar a que lleguen anuncios nuevos, también se evalúan los ya decididos, sobre una **copia** fuera de Supabase y de Vercel. Los originales no se tocan.
+
+- `lib/publication/history.ts` calcula qué habría recomendado el sistema el día que llegó cada uno: con esa fecha, los avisos de ese día y solo el catálogo que ya existía.
+- Quedan fuera los que no se pueden juzgar igual que entonces: sin publicación original, con fotos que no se conservaron o con un precio que no aparece en el texto original. También los que ya se habían comentado con el operador diciéndole la recomendación.
+- Se cargan con `import_evaluations`, solo por mantenimiento, con origen `historica` o `descartada`. Las históricas cuentan en la precisión, una por propiedad; si la misma tiene una evaluación actual, vale la actual.
+- **Descartadas:** publicaciones que no llegaron a borrador. Dicen si el clasificador tira rentas válidas; no entran en la precisión.
+- Límite: título, colonia y recámaras son los guardados hoy; si se corrigieron al aprobar, no se sabe cómo llegaron.
+
 ## Cómo se mide la precisión
 
 La calcula la base (`publication_accuracy()`), con las reglas vigentes: aciertos ÷ recomendadas evaluadas.

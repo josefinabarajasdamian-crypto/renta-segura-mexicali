@@ -16,7 +16,17 @@ export interface ReviewCard {
 export const VERDICTS = ['correcta', 'revisar', 'incorrecta'] as const
 export type Verdict = (typeof VERDICTS)[number]
 export interface Score { right: number; wrong: number; missed: number; held: number; precision: number | null }
-export interface Accuracy { evaluations: Score; individual: Score; bulk: Score; withoutRecommendation: number; missedReasons: Partial<Record<Reason, number>> }
+export interface Accuracy {
+  evaluations: Score
+  individual: Score
+  bulk: Score
+  withoutRecommendation: number
+  missedReasons: Partial<Record<Reason, number>>
+  /** De las recomendadas evaluadas, cuántas son del historial. */
+  historical: number
+  /** Publicaciones descartadas al clasificar que se evaluaron, y cuántas sí servían. */
+  discarded: { evaluated: number; valid: number }
+}
 export interface PublicationReview {
   cards: ReviewCard[]
   /** Borradores sin evaluar, incluidas las tarjetas. */

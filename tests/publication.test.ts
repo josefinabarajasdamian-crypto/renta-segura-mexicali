@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { evaluateListing, REASONS, RULES_VERSION, type Listing, type Reason } from '../lib/publication/quality.ts'
+import { evaluateAsImported, unusableReason, type ImportedPost } from '../lib/publication/history.ts'
 import { afterClassification, CARDS_PER_BATCH, MAX_AUTO_PER_RUN, reviewDrafts, saveEvaluations } from '../lib/publication/service.ts'
 
 const NOW = Date.parse('2026-12-29T18:00:00Z')
@@ -174,4 +175,25 @@ test('lee más de 1000 propiedades: la repetida puede estar al final', async () 
   const filler = Array.from({ length: 1005 }, (_, i) => draft({ id: `p${i}`, zone: `Colonia ${i}`, whatsapp: '', price: 3000 + i * 500, images: [], image_phashes: null, description: `Texto propio ${i}`, needs_review: false }))
   const r = await reviewDrafts(fakeAdmin([draft(), ...filler, draft({ id: 'gemela', needs_review: false })]).client)
   assert.equal(r.exceptions.find((i) => i.id === 'a')?.twin, 'gemela')
+})
+
+const post = (over: Partial<ImportedPost> = {}): ImportedPost => ({ raw: { text: `${good.description} Renta $12,000`, attachments: [{ image: { uri: 'https://x/1.jpg' } }] }, posted_at: '2026-12-09T10:00:00Z', first_seen_at: '2026-12-09T12:00:00Z', recovered: false, ...over })
+const old = { ...good, posted_at: '2026-12-09T10:00:00Z', created_at: '2026-12-09T12:05:00Z' }
+
+test('el historial se evalúa como el día que llegó', () => {
+  assert.equal(evaluateListing(old, [old], { now: NOW }).ready, false, 'hoy ya es antigua')
+  assert.equal(evaluateAsImported({ ...old, import_flags: ['posible_repetida'] }, post(), [old]).ready, true, 'los avisos puestos después no cuentan')
+  assert.deepEqual(evaluateAsImported(old, post({ recovered: true }), [old]).reasons, ['recuperada'])
+  const twin = { ...old, id: 'b' }
+  assert.equal(evaluateAsImported(old, post(), [old, twin]).ready, true, 'una repetida que llegó después no existía')
+  assert.deepEqual(evaluateAsImported(old, post(), [old, { ...twin, created_at: '2026-12-08T00:00:00Z' }]).reasons, ['posible_repetida'])
+})
+
+test('no se mide con anuncios que perdieron sus fotos o cambiaron de precio', () => {
+  assert.equal(unusableReason(old, post()), null)
+  assert.equal(unusableReason({ ...old, images: [] }, post()), 'fotos_perdidas')
+  assert.equal(unusableReason({ ...old, images: [] }, post({ raw: { text: 'Renta $12,000' } })), null, 'llegó sin fotos')
+  assert.equal(unusableReason({ ...old, price: 11000 }, post()), 'precio_modificado')
+  for (const text of ['Renta 12 mil', 'Renta $12,000.00', 'Renta 𝟏𝟐,𝟎𝟎𝟎']) assert.equal(unusableReason(old, post({ raw: { text } })), null, text)
+  assert.equal(unusableReason({ ...old, price: null }, post({ raw: { text: 'Se renta' } })), null)
 })

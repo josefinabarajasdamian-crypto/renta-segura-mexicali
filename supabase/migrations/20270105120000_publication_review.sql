@@ -25,6 +25,8 @@ create table if not exists public.publication_events (
   -- Cómo era el anuncio en ese momento.
   fingerprint text,
   verdict text check (verdict in ('correcta', 'incorrecta', 'revisar')),
+  -- historica: anuncio ya decidido, evaluado como llegó. descartada: publicación que no llegó a borrador (property_id guarda su id).
+  origin text not null default 'actual' check (origin in ('actual', 'historica', 'descartada')),
   batch_id uuid,
   created_at timestamptz not null default now(),
   check (kind <> 'recomendacion' or (ready is not null and score is not null and rules_version is not null and fingerprint is not null)),
@@ -32,6 +34,7 @@ create table if not exists public.publication_events (
 );
 create index if not exists publication_events_property_idx on public.publication_events (property_id, id desc);
 create unique index if not exists publication_events_batch_uniq on public.publication_events (property_id, batch_id) where kind = 'evaluacion';
+create unique index if not exists publication_events_history_uniq on public.publication_events (property_id) where origin <> 'actual';
 comment on column public.publication_events.kind is 'evaluacion: una persona juzgó el anuncio sin ver qué recomendaba el sistema, y no lo publica. aprobacion_sin_origen: publicada fuera del panel (mantenimiento); no cuenta para medir la precisión';
 
 create table if not exists public.publication_settings (
@@ -158,6 +161,21 @@ language sql security definer set search_path = '' as $$
   returning e.property_id, e.ready, e.verdict
 $$;
 
+-- Evaluaciones hechas fuera, sobre una copia del historial. Una por caso y sin repetir al
+-- reintentar. Solo por mantenimiento: ni la app ni el servidor pueden llamarla.
+create or replace function public.import_evaluations(p_rows jsonb, p_by text) returns integer
+language plpgsql security definer set search_path = '' as $$
+declare v_count integer;
+begin
+  insert into public.publication_events (property_id, kind, origin, actor, ready, score, reasons, rules_version, fingerprint, verdict, created_at)
+  select r.id, 'evaluacion', r.origin, p_by, r.ready, r.score, coalesce(r.reasons, '{}'), r.rules_version, 'importacion', r.verdict, r.at
+  from jsonb_to_recordset(p_rows) as r (id uuid, origin text, ready boolean, score smallint, reasons text[], rules_version int, verdict text, at timestamptz)
+  where r.origin in ('historica', 'descartada')
+  on conflict (property_id) where origin <> 'actual' do nothing;
+  get diagnostics v_count = row_count;
+  return v_count;
+end $$;
+
 -- ------------------------------------------------------------
 -- 5. Precisión, solo con las reglas vigentes. Cada propiedad cuenta UNA vez: vale su última
 --    evaluación, y si la tiene, su aprobación o descarte ya no se suma aparte.
@@ -169,8 +187,10 @@ create or replace function public.publication_accuracy() returns jsonb
 language sql stable security definer set search_path = '' as $$
   with rules as (select s.rules_version as v from public.publication_settings s),
   judged as (
-    select distinct on (e.property_id) e.property_id, 'evaluations' as source, e.ready, e.verdict = 'correcta' as good, e.reasons
-    from public.publication_events e, rules where e.kind in ('evaluacion', 'reversion') and e.rules_version = rules.v order by e.property_id, e.id desc
+    select distinct on (e.property_id) e.property_id, 'evaluations' as source, e.ready, e.verdict = 'correcta' as good, e.reasons, e.origin
+    from public.publication_events e, rules where e.kind in ('evaluacion', 'reversion') and e.origin <> 'descartada' and e.rules_version = rules.v
+    -- Una evaluación actual pesa más que la histórica del mismo anuncio, sin importar cuál se cargó después.
+    order by e.property_id, (e.origin = 'actual') desc, e.id desc
   ), decided as (
     select distinct on (e.property_id) e.property_id, e.id, case when e.kind = 'aprobacion_bloque' then 'bulk' else 'individual' end as source, e.kind <> 'descarte' as good
     from public.publication_events e where e.kind in ('aprobacion_individual', 'aprobacion_bloque', 'descarte') and e.property_id not in (select property_id from judged)
@@ -179,7 +199,7 @@ language sql stable security definer set search_path = '' as $$
     select d.property_id, d.source, case when l.rules_version = rules.v then l.ready end as ready, d.good, l.reasons
     from decided d cross join rules
     left join lateral (select e.* from public.publication_events e where e.property_id = d.property_id and e.kind = 'recomendacion' and e.id < d.id order by e.id desc limit 1) l on true
-  ), cases as (select * from judged union all select * from advised),
+  ), cases as (select property_id, source, ready, good, reasons from judged union all select * from advised),
   totals as (
     select k.source, count(*) filter (where ready and good) as right, count(*) filter (where ready and not good) as wrong,
       count(*) filter (where not ready and good) as missed, count(*) filter (where not ready and not good) as held
@@ -188,6 +208,10 @@ language sql stable security definer set search_path = '' as $$
   select (select jsonb_object_agg(t.source, jsonb_build_object('right', t.right, 'wrong', t.wrong, 'missed', t.missed, 'held', t.held, 'precision', t.right::numeric / nullif(t.right + t.wrong, 0))) from totals t)
     || jsonb_build_object(
       'withoutRecommendation', (select count(*) from advised where ready is null),
+      -- Cuántas de las recomendadas evaluadas vienen del historial.
+      'historical', (select count(*) from judged where ready and origin = 'historica'),
+      -- Descartadas al clasificar: miden al clasificador, no la publicación; no entran en la precisión.
+      'discarded', (select jsonb_build_object('evaluated', count(*), 'valid', count(*) filter (where e.verdict = 'correcta')) from public.publication_events e where e.origin = 'descartada'),
       -- Por qué se dejaron fuera las que eran válidas: dice qué regla sobra.
       'missedReasons', coalesce((select jsonb_object_agg(m.reason, m.n) from (select u.reason, count(*) as n from judged j, unnest(j.reasons) u (reason) where not j.ready and j.good group by 1) m), '{}'::jsonb))
 $$;
@@ -263,7 +287,7 @@ begin
 end $$;
 
 revoke all on function public.log_publication_decision(), public.publish_property(uuid, text, numeric, text, uuid), public.record_recommendations(jsonb, text), public.auto_publication_blocker(),
-  public.property_fingerprint(public.properties), public.catalog_version(), public.save_evaluations(jsonb, text, uuid), public.publication_accuracy(),
+  public.property_fingerprint(public.properties), public.catalog_version(), public.save_evaluations(jsonb, text, uuid), public.import_evaluations(jsonb, text), public.publication_accuracy(),
   public.set_auto_publication(boolean, text), public.auto_publish_property(uuid, int), public.revert_auto_publication(uuid, text) from public, anon, authenticated, service_role;
 grant execute on function public.publish_property(uuid, text, numeric, text, uuid) to authenticated;
 grant execute on function public.record_recommendations(jsonb, text), public.catalog_version(), public.save_evaluations(jsonb, text, uuid), public.publication_accuracy(), public.auto_publication_blocker(),

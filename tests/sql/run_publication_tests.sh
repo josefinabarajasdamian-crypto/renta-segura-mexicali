@@ -76,6 +76,17 @@ eq "$(ev "$E3" correcta inventada)" 0 "no acepta una evaluación de otra versió
 H=$(fp "$E3"); $P -c "update properties set price=1 where id='$E3'"; eq "$(ev "$E3" incorrecta "$H")" 0 "ni si el anuncio cambió desde que se mostró"
 eq "$(ev "$E1" incorrecta)" 0 "ni sobre algo ya publicado"
 if s "select * from save_evaluations('[{\"property_id\":\"$E2\",\"verdict\":\"x\",\"fingerprint\":\"$(fp "$E2")\"}]','o','$LOTE')" >/dev/null 2>&1; then fail "aceptó una opinión inexistente"; fi; ok "solo tres respuestas posibles"
+# Historial evaluado fuera
+hist() { $P -Atc "select import_evaluations('$1','op@x')"; }
+U1=00000000-0000-0000-0000-0000000000d1; U2=00000000-0000-0000-0000-0000000000d2
+fila() { echo "{\"id\":\"$1\",\"origin\":\"$2\",\"ready\":$3,\"score\":90,\"rules_version\":${5:-1},\"verdict\":\"$4\",\"at\":\"2026-12-30T05:00:00Z\"}"; }
+LISTA="[$(fila $U1 historica true correcta),$(fila $U2 descartada false correcta),$(fila "$E2" historica true incorrecta)]"
+eq "$(hist "$LISTA")$(hist "$LISTA")" 30 "se importa una vez por caso; repetir no duplica"
+eq "$(acc)|$($P -Atc "select (a->>'historical')||'/'||(a->'discarded'->>'evaluated')||'/'||(a->'discarded'->>'valid') from publication_accuracy() a")" "3/0/1/1|1/1/1" "la histórica suma, la descartada se cuenta aparte y una actual pesa más que la histórica del mismo anuncio"
+eq "$(hist "[$(fila 00000000-0000-0000-0000-0000000000d3 actual true correcta)]")" 0 "no se puede importar como si fuera actual"
+eq "$(hist "[$(fila 00000000-0000-0000-0000-0000000000d4 historica true correcta 9)]")$(acc)" "13/0/1/1" "con otras reglas se guarda, pero no cuenta"
+if s "select import_evaluations('[]','x')" >/dev/null 2>&1; then fail "el servidor pudo importar"; fi; ok "ni el servidor puede importar evaluaciones"
+$P -c "delete from publication_events where origin<>'actual'"
 # Decisiones de siempre, aparte
 add i1; add i2; add b1; add s1; for t in i1 i2 b1; do rec "$(id $t)" true 90 >/dev/null; done; add i3; rec "$(id i3)" false 50 >/dev/null
 $P -Atc "$OP; select publish_property('$(id i1)','i1',9000,'z'); select publish_property('$(id i3)','i3',9000,'z'); select publish_property('$(id s1)','s1',9000,'z'); select publish_property('$(id b1)','b1',9000,'z','00000000-0000-0000-0000-0000000000cc')" >/dev/null; $P -c "delete from properties where title='i2'"
@@ -141,7 +152,7 @@ no_enciende "0 de 60" "así que hay que volver a comprobarla"
 eq "$(rec "$G" true 100 1)" 0 "una app con reglas viejas no pisa a la nueva"
 eq "$(s "select set_auto_publication(false,'op')")" f "apagar siempre se puede"
 
-for r in anon authenticated; do for q in "select * from publication_events" "select * from publication_settings" "select * from publication_checks" "select record_recommendations('[]','')" "select catalog_version()" "select * from save_evaluations('[]','x',null)" "select publication_accuracy()" "select set_auto_publication(true,'x')" "select auto_publish_property('$N',1)" "select revert_auto_publication('$N','x')" "select auto_publication_blocker()" "select log_publication_decision()"; do
+for r in anon authenticated; do for q in "select * from publication_events" "select * from publication_settings" "select * from publication_checks" "select record_recommendations('[]','')" "select catalog_version()" "select * from save_evaluations('[]','x',null)" "select publication_accuracy()" "select import_evaluations('[]','x')" "select set_auto_publication(true,'x')" "select auto_publish_property('$N',1)" "select revert_auto_publication('$N','x')" "select auto_publication_blocker()" "select log_publication_decision()"; do
   if $P -c "set role $r; $q" >/dev/null 2>&1; then fail "$r pudo: $q"; fi; done; ok "$r sin acceso"; done
 if s "delete from publication_events" >/dev/null 2>&1; then fail "borró el registro"; fi; ok "el registro no se puede borrar ni desde el servidor"
 echo "SQL publicación: todas las pruebas pasaron"
