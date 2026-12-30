@@ -19,6 +19,8 @@ export interface Listing {
   description: string | null
   images: string[] | null
   image_phashes: string[] | null
+  /** 'pendiente': falta la huella de alguna foto. */
+  photos_state?: string | null
   posted_at: string | null
   import_flags: string[] | null
   source_url: string | null
@@ -71,7 +73,7 @@ const comparable = (p: Listing) => ({ id: p.id, phone: p.whatsapp, price: p.pric
 
 /** Misma colonia, precio cercano y recámaras compatibles, pero sin fotos en ambos lados que lo aclaren. Las vencidas no estorban: ya no se ven. */
 function unresolvedLookalike(a: Listing, b: Listing): boolean {
-  if (a.image_phashes?.length && b.image_phashes?.length) return false
+  if ([a, b].every((p) => p.image_phashes?.length && p.photos_state !== 'pendiente')) return false
   if (a.bedrooms != null && b.bedrooms != null && a.bedrooms !== b.bedrooms) return false
   if (a.price == null || b.price == null || Math.abs(a.price - b.price) > 0.2 * Math.max(a.price, b.price)) return false
   return compareZones(a.zone, b.zone) === 'igual'
@@ -102,7 +104,7 @@ export function evaluateListing(p: Listing, catalog: Listing[], { now = Date.now
   const total = p.images?.length ?? 0
   const different = distinctPhotos(p.image_phashes ?? [])
   if (total === 0 || flags.has('sin_fotos')) reasons.add('sin_fotos')
-  else if (different === 0) reasons.add('fotos_sin_comparar')
+  else if (different === 0 || p.photos_state === 'pendiente') reasons.add('fotos_sin_comparar')
   else if (different < 2) reasons.add('pocas_fotos')
   check('Fotos', 25, reasons.has('sin_fotos') ? 0 : different >= 4 ? 25 : different >= 2 ? 18 : 5, `${total} guardada(s), ${different} distinta(s)`)
 

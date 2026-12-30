@@ -1,12 +1,9 @@
 // Medición del piloto: proyección conjunta, resultados por día y repaso de borradores.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import sharp from 'sharp'
-import { reviewOldDrafts } from '../lib/apify-processing.ts'
 import type { GroupState, PlanInput } from '../lib/apify-sync/planner.ts'
 import { projectCycle } from '../lib/apify-sync/projection.ts'
 import { dailyResults, type RunResult } from '../lib/apify-sync/results.ts'
-import { memoryAdmin } from './helpers/memory-admin.ts'
 
 const NOW = Date.parse('2026-12-29T15:00:00Z')
 const DAY = 86_400_000
@@ -43,27 +40,4 @@ test('resultados por día: costo por útil, frescura ponderada, repetidas entre 
   assert.equal(open.totals.usd, null, 'sin costo confirmado no se inventa')
   assert.deepEqual([first.totals.useful, first.totals.approved, first.totals.doubtful, first.totals.freshnessHours, first.totals.repeated, first.totals.crossDuplicates], [5, 3, 3, 2, 3, 1])
   assert.ok(Math.abs((first.totals.usdPerUseful as number) - 0.028) < 1e-9)
-})
-
-test('borradores anteriores: se señalan las repetidas sin borrar nada ni tocar lo publicado', async () => {
-  const noise = (seed: number) => sharp(Buffer.from(Array.from({ length: 32 * 32 * 3 }, (_, i) => (i * i * seed + i * 31) % 256)), { raw: { width: 32, height: 32, channels: 3 } }).resize(200, 200).jpeg().toBuffer()
-  const files: Record<string, Buffer> = { 'https://s/a': await noise(3), 'https://s/b': await noise(7) }
-  const fetchImage = async (u: string) => (files[u] ? { buffer: files[u], mimeType: 'image/jpeg' } : null)
-  const base = { source: 'apify_facebook', status: 'Disponible', image_phashes: null, import_flags: [], possible_duplicate_of: null, bedrooms: 2, description: null, images: [], whatsapp: '', posted_at: null, renewed_at: null }
-  const old = { ...base, id: 'publicada', needs_review: false, price: 12500, zone: 'Nueva Esperanza', whatsapp: '6861940902', images: ['https://s/a', 'https://s/b'], created_at: '2026-08-01T00:00:00Z' }
-  const { admin, tables } = memoryAdmin({ properties: [
-    old,
-    { ...base, id: 'repetida', needs_review: true, price: 12500, zone: 'Nueva Esperanza', whatsapp: '6861940902', images: ['https://s/a', 'https://s/b'], created_at: '2026-12-28T00:00:00Z' },
-    { ...base, id: 'otra', needs_review: true, price: 9000, zone: 'Centro', whatsapp: '6861940902', created_at: '2026-12-28T00:00:01Z', import_flags: ['sin_fotos'] },
-    { ...base, id: 'foto_caida', needs_review: true, price: 7000, zone: 'Sur', images: ['https://s/x'], created_at: '2026-12-28T00:00:02Z' },
-  ] })
-  const before = JSON.stringify(old)
-  assert.deepEqual(await reviewOldDrafts(admin, fetchImage), { reviewed: 2, flagged: 1 })
-  const find = (id: string) => tables.properties.find((p) => p.id === id) as Record<string, unknown>
-  assert.deepEqual([find('repetida').import_flags, find('repetida').possible_duplicate_of, find('repetida').needs_review], [['posible_repetida'], 'publicada', true])
-  assert.deepEqual([find('otra').import_flags, find('otra').possible_duplicate_of], [['sin_fotos'], null], 'el teléfono solo no basta')
-  assert.equal(find('foto_caida').image_phashes, null, 'sin poder leer sus fotos se reintenta después')
-  assert.equal(JSON.stringify(find('publicada')), before, 'lo publicado queda idéntico')
-  assert.equal(tables.properties.length, 4)
-  assert.deepEqual(await reviewOldDrafts(admin, fetchImage), { reviewed: 0, flagged: 0 }, 'cada borrador se revisa una vez')
 })

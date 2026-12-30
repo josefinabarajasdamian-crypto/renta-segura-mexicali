@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { evaluateListing, MIN_SCORE, RULES_VERSION, type Evaluation, type Listing, type Reason } from './quality.ts'
 
-const LISTING_COLUMNS = 'id, title, price, zone, bedrooms, whatsapp, description, images, image_phashes, posted_at, import_flags, source_url, status, created_at, renewed_at, needs_review, source'
+const LISTING_COLUMNS = 'id, title, price, zone, bedrooms, whatsapp, description, images, image_phashes, photos_state, posted_at, import_flags, source_url, status, created_at, renewed_at, needs_review, source'
 /** Tope por ciclo: un error de reglas no puede llenar el sitio de golpe. */
 export const MAX_AUTO_PER_RUN = 10
 export const CARDS_PER_BATCH = 10
@@ -65,7 +65,19 @@ async function readSettings(admin: SupabaseClient) {
 async function evaluateOnce(admin: SupabaseClient, minScore: number, record: boolean) {
   // Primero la versión: lo que cambie mientras se lee o evalúa hace que no se anote nada.
   const version = record ? await call<string>(admin, 'catalog_version') : null
-  const catalog = (await readAll<Row>(admin, 'properties', LISTING_COLUMNS)).map((p) => ({ ...p, price: p.price === null ? null : Number(p.price) }))
+  const [rows, prints] = await Promise.all([
+    readAll<Row>(admin, 'properties', LISTING_COLUMNS),
+    readAll<{ url: string; hash: string | null; status: string }>(admin, 'image_fingerprints', 'url, hash, status', 'url'),
+  ])
+  // Las huellas se leen del registro: están completas aunque la base aún no las haya entregado a las propiedades.
+  const print = new Map(prints.map((f) => [f.url, f]))
+  const catalog = rows.map((p) => {
+    const known = (p.images ?? []).flatMap((u) => print.get(u) ?? [])
+    return {
+      ...p, price: p.price === null ? null : Number(p.price),
+      ...(known.length > 0 ? { image_phashes: known.flatMap((f) => f.hash ?? []), photos_state: known.some((f) => f.status === 'pendiente') ? 'pendiente' : 'lista' } : {}),
+    }
+  })
   const byId = new Map(catalog.map((p) => [p.id, p]))
   const items: ReviewItem[] = catalog.filter((p) => p.needs_review && p.source === 'apify_facebook').map((p) => {
     const e = evaluateListing(p, catalog, { minScore })

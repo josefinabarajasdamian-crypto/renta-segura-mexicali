@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { petsPolicyFrom, toRoomCount } from './apify-sync/field-sanitizers.ts'
 import { createClassifier, SaturatedError, type Classifier, type FetchedImage, type GeminiQuota, type ParsedListing } from './apify-sync/gemini.ts'
-import { perceptualHash } from './apify-sync/image-hash.ts'
-import { compareProperties, strongestMatch, type Comparison } from './apify-sync/duplicates.ts'
+import { EXISTING_COLUMNS, findDuplicate, type ExistingProperty } from './photos/compare.ts'
+import { fetchImageBuffer, hashesOf, registerPhotos, storedHashes } from './photos/fingerprints.ts'
 import {
   ageFlags, discardWithoutAi, isSalePost, looksLikeRental, readPost, samePhoneKey,
   type DiscardReason, type ImportFlag, type PostContent,
@@ -62,16 +62,6 @@ function cleanPropertyPrice(price: number | null): number | null {
   return price
 }
 
-async function fetchImageBuffer(url: string): Promise<FetchedImage | null> {
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) })
-    if (!res.ok) return null
-    return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: res.headers.get('content-type') || 'image/jpeg' }
-  } catch {
-    return null
-  }
-}
-
 function hashImage(image: FetchedImage): string {
   return createHash('sha256').update(image.buffer).digest('hex')
 }
@@ -92,7 +82,9 @@ export async function removeStoredImages(admin: SupabaseClient, urls: string[]):
 }
 
 async function uploadAll(admin: SupabaseClient, images: FetchedImage[]): Promise<string[]> {
-  return (await Promise.all(images.map((i) => uploadImageToStorage(admin, i)))).filter((u): u is string => Boolean(u))
+  const stored = (await Promise.all(images.map(async (image) => ({ image, url: await uploadImageToStorage(admin, image) })))).filter((s): s is { image: FetchedImage; url: string } => s.url !== null)
+  await registerPhotos(admin, stored)
+  return stored.map((s) => s.url)
 }
 
 // Si se pasa deadlineMs, deja de arrancar posts nuevos una vez que se cumple (los que
@@ -153,23 +145,6 @@ export interface ProcessResult {
   outcomes: Map<ApifyPost, PostOutcome>
   geminiRequests: number
 }
-
-interface ExistingProperty {
-  id: string
-  whatsapp: string | null
-  price: number | null
-  zone: string | null
-  bedrooms: number | null
-  description: string | null
-  image_phashes: string[] | null
-  images: string[] | null
-  needs_review: boolean | null
-  status: string
-  created_at: string
-  posted_at: string | null
-  renewed_at: string | null
-}
-const EXISTING_COLUMNS = 'id, whatsapp, price, zone, bedrooms, description, image_phashes, images, needs_review, status, created_at, posted_at, renewed_at'
 
 const expiryOf = (p: ExistingProperty): ExpiryInput => ({ status: p.status, createdAt: p.created_at, postedAt: p.posted_at, renewedAt: p.renewed_at })
 /** Si el anuncio anterior ya no se muestra, el nuevo es noticia: la propiedad vuelve a estar disponible. */
@@ -281,7 +256,8 @@ export async function processApifyPosts(
     }
 
     const images = await fetchAll(photoUrls, fetchImage)
-    const phashes = (await Promise.all(images.map((i) => perceptualHash(i.buffer)))).filter((h): h is string => h !== null)
+    // Las apartadas mientras Gemini estaba saturado ya tienen su huella.
+    const phashes = context.images?.length ? await storedHashes(admin, context.images, fetchImage) : await hashesOf(images)
     return oneAtATime(() => saveProperty(post, content, parsed, images, phashes, context, admin, batchIds?.get(post), sourceKey, fetchImage))
   }
 
@@ -397,80 +373,6 @@ async function saveProperty(
     throw error
   }
   return { status: 'saved', table: 'properties', id: (data?.id as string | undefined) ?? null, decision: { by: context.forced ? 'operador' : 'ia', reason: 'oferta', ...(parsed.confidence !== null ? { confidence: parsed.confidence } : {}) } }
-}
-
-async function findDuplicate(
-  admin: SupabaseClient,
-  candidate: Candidate,
-  fetchImage: (url: string) => Promise<FetchedImage | null>,
-): Promise<(Comparison & { match: ExistingProperty }) | null> {
-  const recent = () => admin.from('properties').select(EXISTING_COLUMNS).order('created_at', { ascending: false }).limit(60)
-  const queries = [
-    // El teléfono se guardó con y sin lada país.
-    ...(candidate.phone ? [recent().like('whatsapp', `%${candidate.phone}`)] : []),
-    ...(candidate.price !== null ? [recent().eq('price', candidate.price)] : []),
-    ...(candidate.photos.length > 0 ? [recent().overlaps('image_phashes', candidate.photos)] : []),
-  ]
-  const found = new Map<string, ExistingProperty>()
-  for (const { data, error } of await Promise.all(queries)) {
-    if (error) throw error
-    for (const row of (data ?? []) as unknown as ExistingProperty[]) found.set(row.id, { ...row, price: row.price === null ? null : Number(row.price) })
-  }
-  return compareWith(admin, candidate, [...found.values()], fetchImage)
-}
-
-type Candidate = { phone: string; price: number | null; zone: string | null; bedrooms: number | null; text: string; photos: string[] }
-
-async function hashStored(images: string[] | null, fetchImage: (url: string) => Promise<FetchedImage | null>): Promise<string[]> {
-  const stored = await fetchAll((images ?? []).filter((u) => u.startsWith('https://')).slice(0, 6), fetchImage)
-  return (await Promise.all(stored.map((i) => perceptualHash(i.buffer)))).filter((h): h is string => h !== null)
-}
-
-async function compareWith(
-  admin: SupabaseClient, candidate: Candidate, existing: ExistingProperty[], fetchImage: (url: string) => Promise<FetchedImage | null>, saveHashes = true,
-): Promise<(Comparison & { match: ExistingProperty }) | null> {
-  const candidates = existing.map((p) => ({ ...p, phone: p.whatsapp, text: p.description, photos: p.image_phashes }))
-  // Los anuncios anteriores a esta función no tienen huella de fotos: se calcula solo
-  // para los que ya se parecen, y se guarda.
-  const pending = candidates.filter((c) => !c.photos?.length && c.images?.length && compareProperties({ ...candidate, photos: null }, c).reasons.length >= 2).slice(0, 3)
-  await Promise.all(pending.map(async (c) => {
-    c.photos = await hashStored(c.images, fetchImage)
-    if (saveHashes && c.photos.length > 0) await admin.from('properties').update({ image_phashes: c.photos }).eq('id', c.id)
-  }))
-  return strongestMatch(candidate, candidates)
-}
-
-/**
- * Compara con las reglas actuales los borradores importados antes de que existieran (los
- * que no tienen huella de fotos). Solo señala: no elimina nada ni toca lo publicado, y
- * cada borrador se revisa una vez.
- */
-export async function reviewOldDrafts(admin: SupabaseClient, fetchImage: (url: string) => Promise<FetchedImage | null> = fetchImageBuffer): Promise<{ reviewed: number; flagged: number }> {
-  const drafts = await admin.from('properties').select(`${EXISTING_COLUMNS}, import_flags`).eq('source', 'apify_facebook').eq('needs_review', true).is('image_phashes', null).order('created_at', { ascending: true }).limit(20)
-  if (drafts.error) throw drafts.error
-  const rows = (drafts.data ?? []) as unknown as Array<ExistingProperty & { import_flags: string[] | null }>
-  if (rows.length === 0) return { reviewed: 0, flagged: 0 }
-  const all = await admin.from('properties').select(EXISTING_COLUMNS).order('created_at', { ascending: false }).limit(1000)
-  if (all.error) throw all.error
-  const catalog = ((all.data ?? []) as unknown as ExistingProperty[]).map((p) => ({ ...p, price: p.price === null ? null : Number(p.price) }))
-  let reviewed = 0
-  let flagged = 0
-  for (const draft of rows) {
-    const photos = await hashStored(draft.images, fetchImage)
-    // Tiene fotos pero hoy no se pudieron leer: se intenta la próxima vez.
-    if (photos.length === 0 && draft.images?.length) continue
-    const candidate = { phone: draft.whatsapp ?? '', price: draft.price === null ? null : Number(draft.price), zone: draft.zone, bedrooms: draft.bedrooms, text: draft.description ?? '', photos }
-    // Solo contra lo que llegó antes: así una pareja no se señala mutuamente.
-    const match = await compareWith(admin, candidate, catalog.filter((p) => p.id !== draft.id && p.created_at <= draft.created_at), fetchImage, false)
-    const { error } = await admin.from('properties').update({
-      image_phashes: photos,
-      ...(match ? { import_flags: [...new Set([...(draft.import_flags ?? []), 'posible_repetida'])], possible_duplicate_of: match.match.id } : {}),
-    }).eq('id', draft.id).eq('needs_review', true)
-    if (error) throw error
-    reviewed++
-    if (match) flagged++
-  }
-  return { reviewed, flagged }
 }
 
 async function findSavedBySourceKey(admin: SupabaseClient, keys: string[]): Promise<Map<string, UpdateTarget>> {
