@@ -82,10 +82,10 @@ test('LÍMITE CONOCIDO: una fecha vieja impresa en la foto no se detecta sin lee
 })
 
 type Call = { fn: string; args: Record<string, unknown> }
-type Fake = { enabled?: boolean; events?: unknown[]; staleTimes?: number }
-function fakeAdmin(properties: Array<Record<string, unknown>>, { enabled = false, events = [], staleTimes = 0 }: Fake = {}) {
+type Fake = { prints?: unknown[]; enabled?: boolean; events?: unknown[]; staleTimes?: number }
+function fakeAdmin(properties: Array<Record<string, unknown>>, { prints = [], enabled = false, events = [], staleTimes = 0 }: Fake = {}) {
   const calls: Call[] = []
-  const tables: Record<string, unknown[]> = { properties, publication_events: events, publication_checks: properties.map((p) => ({ property_id: p.id, fingerprint: `f-${p.id}` })) }
+  const tables: Record<string, unknown[]> = { image_fingerprints: prints, properties, publication_events: events, publication_checks: properties.map((p) => ({ property_id: p.id, fingerprint: `f-${p.id}` })) }
   const answers: Record<string, () => unknown> = {
     catalog_version: () => `v${calls.length}`,
     record_recommendations: () => (staleTimes-- > 0 ? null : 1),
@@ -135,6 +135,13 @@ test('las tarjetas mezclan recomendadas y dudosas sin decir cuál es cuál', asy
   assert.deepEqual(r.cards.map((c) => c.id), r.cards.map((c) => c.id).sort(), 'el orden no agrupa por recomendación')
   assert.equal((await reviewDrafts(fakeAdmin(doubtful).client)).cards.length, 9, 'sin recomendadas, se evalúan las dudosas')
   assert.equal((await reviewDrafts(fakeAdmin(readyDrafts(12)).client)).cards.length, 10)
+})
+
+test('usa las huellas del registro aunque la propiedad no las tenga todavía', async () => {
+  const p = draft({ image_phashes: null })
+  const prints = (status: string) => HASHES.map((hash, i) => ({ url: `${i + 1}`, hash: i === 3 && status === 'pendiente' ? null : hash, status: i === 3 ? status : 'lista' }))
+  assert.equal((await reviewDrafts(fakeAdmin([p], { prints: prints('lista') }).client)).ready.length, 1)
+  assert.deepEqual((await reviewDrafts(fakeAdmin([p], { prints: prints('pendiente') }).client)).exceptions[0].reasons, ['fotos_sin_comparar'])
 })
 
 test('lo ya evaluado no se vuelve a pedir, salvo que cambie el anuncio o las reglas', async () => {

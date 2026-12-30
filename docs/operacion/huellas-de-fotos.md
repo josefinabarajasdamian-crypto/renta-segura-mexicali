@@ -26,11 +26,15 @@ Al completarse las huellas se buscan parecidas en **todo** el catálogo (`simila
 - Borrador con coincidencia: recibe el aviso «Posible repetida» y espera a una persona.
 - Ya publicada, incluidas las registradas a mano: solo se anota `possible_duplicate_of`. No se oculta ni se borra.
 
+## En espera
+
+Nace en espera (`photo_rules_enabled = false`) para no alterar un piloto en curso: calcula y guarda todas las huellas, pero no las entrega a las propiedades ni cambia cómo se detectan repetidas. Rellenar las antiguas bastaría para cambiar los duplicados, porque las reglas de siempre ya usan `image_phashes`. La recomendación de publicación sí las lee, directo del registro.
+
+Para terminar la espera, con autorización del operador: `select public.release_photo_rules();`. Entonces se comparan las propiedades cuyas huellas cambian y pueden aparecer avisos de repetida en borradores, que el planificador cuenta como «en duda».
+
 ## Desplegar
 
 1. Respaldo, `20270105120000_publication_review.sql` y después `20270106120000_photo_fingerprints.sql`.
-2. Publicar el código enseguida: hasta entonces, lo importado tampoco pierde nada, pero sus huellas esperan en cola.
-
-Al aplicarla conserva las huellas existentes y pone en cola las que faltan (459 fotos de 124 propiedades el 30 de diciembre). Después pueden aparecer avisos nuevos de repetidas en borradores; el planificador los cuenta como «en duda», igual que hoy. Por eso conviene hacerlo al terminar el piloto.
+2. Publicar el código enseguida.
 
 Volver atrás: revertir el código y `select cron.unschedule('renta-segura-huellas')`.

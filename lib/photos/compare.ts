@@ -28,9 +28,9 @@ export async function findDuplicate(admin: SupabaseClient, candidate: Candidate,
     const q = admin.from('properties').select(EXISTING_COLUMNS).order('created_at', { ascending: false }).limit(60)
     return self ? q.neq('id', self.id).lte('created_at', self.created_at) : q
   }
-  // Las fotos parecidas se buscan en todo el catálogo, no solo entre las de igual teléfono o precio.
+  // Las fotos parecidas se buscan en todo el catálogo. Con las reglas nuevas en espera la base
+  // no devuelve ninguna, y quedan las de siempre: teléfono, precio y huella idéntica.
   const similar = candidate.photos.length > 0 ? await admin.rpc('similar_photo_properties', { p_hashes: candidate.photos, p_exclude: self?.id ?? null, p_before: self?.created_at ?? null }) : null
-  // Sin esa búsqueda se sigue con las fotos exactas, el teléfono y el precio: no se detiene la importación.
   if (similar?.error) console.warn('[huellas] búsqueda parcial:', similar.error.message)
   const ids = (similar?.data ?? []) as string[]
   const queries = [
@@ -38,7 +38,7 @@ export async function findDuplicate(admin: SupabaseClient, candidate: Candidate,
     ...(candidate.phone ? [recent().like('whatsapp', `%${candidate.phone}`)] : []),
     ...(candidate.price !== null ? [recent().eq('price', candidate.price)] : []),
     ...(ids.length > 0 ? [recent().in('id', ids)] : []),
-    ...(similar?.error ? [recent().overlaps('image_phashes', candidate.photos)] : []),
+    ...(candidate.photos.length > 0 ? [recent().overlaps('image_phashes', candidate.photos)] : []),
   ]
   const found = new Map<string, ExistingProperty>()
   for (const { data, error } of await Promise.all(queries)) {
@@ -48,7 +48,10 @@ export async function findDuplicate(admin: SupabaseClient, candidate: Candidate,
   const candidates = [...found.values()].map((p) => ({ ...p, phone: p.whatsapp, text: p.description, photos: p.image_phashes }))
   // Si una muy parecida todavía espera sus huellas, no se espera a la cola: se calculan ahora.
   const pending = candidates.filter((c) => !c.photos?.length && c.images?.length && compareProperties({ ...candidate, photos: null }, c).reasons.length >= 2).slice(0, 3)
-  await Promise.all(pending.map(async (c) => { c.photos = await storedHashes(admin, (c.images ?? []).slice(0, 6), fetchImage) }))
+  await Promise.all(pending.map(async (c) => {
+    c.photos = await storedHashes(admin, (c.images ?? []).slice(0, 6), fetchImage)
+    if (c.photos.length > 0) await admin.from('properties').update({ image_phashes: c.photos }).eq('id', c.id)
+  }))
   return strongestMatch(candidate, candidates)
 }
 

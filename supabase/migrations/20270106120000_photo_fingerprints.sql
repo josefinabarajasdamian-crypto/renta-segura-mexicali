@@ -3,11 +3,19 @@
 -- entrada: importada, recuperada, registrada a mano o con fotos cambiadas.
 --
 -- Requiere 20270105120000. Idempotente. No borra ni publica nada, y no toca el planificador.
+--
+-- Nace EN ESPERA: calcula y guarda huellas, pero no se las entrega a las propiedades ni
+-- cambia cómo se detectan repetidas. Así no altera las estadísticas de un piloto en curso.
+-- Se activa con release_photo_rules(), solo por mantenimiento.
 do $$ begin
   if to_regprocedure('public.publication_accuracy()') is null then
     raise exception 'Falta aplicar 20270105120000_publication_review.sql';
   end if;
 end $$;
+
+alter table public.publication_settings add column if not exists photo_rules_enabled boolean not null default false;
+create or replace function public.photo_rules_enabled() returns boolean
+language sql stable security definer set search_path = '' as $$ select coalesce((select s.photo_rules_enabled from public.publication_settings s), false) $$;
 
 create table if not exists public.image_fingerprints (
   url text primary key,
@@ -43,6 +51,8 @@ language plpgsql security definer set search_path = '' as $$
 declare v_pending boolean; v_internal boolean := current_setting('renta.photos', true) = '1';
 begin
   insert into public.image_fingerprints (url) select distinct u from unnest(new.images) u where public.is_stored_photo(u) on conflict do nothing;
+  -- En espera, la propiedad queda tal como la escribió quien la guardó.
+  if not public.photo_rules_enabled() then new.photos_state := 'lista'; return new; end if;
   select coalesce(array_agg(f.hash order by i.n) filter (where f.hash is not null), '{}'), coalesce(bool_or(f.status = 'pendiente'), false)
   into new.image_phashes, v_pending
   from unnest(new.images) with ordinality i (url, n) join public.image_fingerprints f on f.url = i.url;
@@ -51,7 +61,7 @@ begin
     when cardinality(new.image_phashes) = 0 then 'lista'
     -- La importación ya comparó con el catálogo antes de guardar.
     when tg_op = 'INSERT' then case when new.source = 'apify_facebook' then 'lista' else 'por_comparar' end
-    when new.images is distinct from old.images or old.photos_state = 'pendiente' then 'por_comparar'
+    when new.images is distinct from old.images or new.image_phashes is distinct from old.image_phashes or old.photos_state = 'pendiente' then 'por_comparar'
     when v_internal then new.photos_state
     else old.photos_state end;
   return new;
@@ -89,7 +99,7 @@ begin
       where f.status = 'pendiente'
     returning f.url, f.status
   ) select coalesce(array_agg(s.url) filter (where s.status <> 'pendiente'), '{}') into v_done from saved s;
-  update public.properties set photos_state = photos_state where images && v_done;
+  if public.photo_rules_enabled() then update public.properties set photos_state = photos_state where images && v_done; end if;
   return cardinality(v_done);
 end $$;
 
@@ -100,7 +110,7 @@ create or replace function public.similar_photo_properties(p_hashes text[], p_ex
 language sql stable security definer set search_path = '' as $$
   select p.id from public.properties p cross join lateral unnest(p.image_phashes) h (hash) join unnest(p_hashes) c (hash)
     on bit_count(('x' || h.hash)::bit(64) # ('x' || c.hash)::bit(64)) <= 5
-  where p.id is distinct from p_exclude and (p_before is null or p.created_at <= p_before)
+  where public.photo_rules_enabled() and p.id is distinct from p_exclude and (p_before is null or p.created_at <= p_before)
   group by p.id order by count(distinct c.hash) desc, p.id limit 60
 $$;
 
@@ -118,6 +128,17 @@ begin
   v_found := found;
   perform set_config('renta.photos', '', true);
   return v_found;
+end $$;
+
+-- Fin de la espera: entrega las huellas guardadas y deja por comparar las que cambian.
+create or replace function public.release_photo_rules() returns integer
+language plpgsql security definer set search_path = '' as $$
+declare v_count integer;
+begin
+  update public.publication_settings set photo_rules_enabled = true where id;
+  update public.properties set photos_state = photos_state where cardinality(images) > 0;
+  get diagnostics v_count = row_count;
+  return v_count;
 end $$;
 
 -- ------------------------------------------------------------
@@ -147,7 +168,7 @@ do $$ begin
 end $$;
 
 revoke all on function public.is_stored_photo(text), public.sync_property_photos(), public.claim_image_fingerprints(int), public.save_image_fingerprints(jsonb), public.similar_photo_properties(text[], uuid, timestamptz),
-  public.finish_photo_check(uuid, text[], uuid), public.photo_work_waiting(), public.fire_photo_tick() from public, anon, authenticated, service_role;
+  public.finish_photo_check(uuid, text[], uuid), public.photo_rules_enabled(), public.release_photo_rules(), public.photo_work_waiting(), public.fire_photo_tick() from public, anon, authenticated, service_role;
 grant execute on function public.claim_image_fingerprints(int), public.save_image_fingerprints(jsonb), public.similar_photo_properties(text[], uuid, timestamptz), public.finish_photo_check(uuid, text[], uuid) to service_role;
 
 -- ------------------------------------------------------------
@@ -159,6 +180,6 @@ from public.properties p cross join lateral unnest(p.images, p.image_phashes) u 
 -- Con la misma cantidad se sabe qué huella es de qué foto; si no, se vuelven a calcular.
 where cardinality(p.images) = cardinality(p.image_phashes) and public.is_stored_photo(u.url) and u.hash ~ '^[0-9a-f]{16}$'
 order by u.url on conflict do nothing;
-update public.properties set photos_state = photos_state where cardinality(images) > 0;
+insert into public.image_fingerprints (url) select distinct u from public.properties p, unnest(p.images) u where public.is_stored_photo(u) on conflict do nothing;
 
 notify pgrst, 'reload schema';

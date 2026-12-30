@@ -12,7 +12,8 @@ const UNIQUE: Record<string, Array<(r: Row) => string | null>> = {
   demands: [(r) => `m:${r.message}`, (r) => (r.source_post_key ? `k:${r.source_post_key}` : null)],
 }
 
-export function memoryAdmin(seed: Partial<Record<'properties' | 'demands', Row[]>> = {}) {
+/** `hold`: reglas de fotos en espera, como nace la base; las huellas se guardan pero no se entregan. */
+export function memoryAdmin(seed: Partial<Record<'properties' | 'demands', Row[]>> = {}, { hold = false } = {}) {
   const tables: Record<string, Row[]> = { properties: [...(seed.properties ?? [])], demands: [...(seed.demands ?? [])] }
   const stored = new Set<string>()
   // Como la base: el registro reparte las huellas a las propiedades que usan cada foto.
@@ -20,6 +21,7 @@ export function memoryAdmin(seed: Partial<Record<'properties' | 'demands', Row[]
   const calls: Array<{ fn: string; args: Row }> = []
   const failing = new Set<string>()
   const sync = (p: Row, urls?: string[]) => {
+    if (hold) return
     const images = (p.images ?? []) as string[]
     if (urls && !images.some((u) => urls.includes(u))) return
     const rows = images.map((u) => prints.get(u))
@@ -44,7 +46,7 @@ export function memoryAdmin(seed: Partial<Record<'properties' | 'demands', Row[]
       urls.forEach((u) => claimed.add(u))
       return urls
     },
-    similar_photo_properties: ({ p_hashes, p_exclude, p_before }) => tables.properties.filter((p) => p.id !== p_exclude && (!p_before || String(p.created_at) <= String(p_before)) && ((p.image_phashes ?? []) as string[]).some((h) => (p_hashes as string[]).some((x) => distance(h, x) <= 5))).map((p) => p.id),
+    similar_photo_properties: ({ p_hashes, p_exclude, p_before }) => hold ? [] : tables.properties.filter((p) => p.id !== p_exclude && (!p_before || String(p.created_at) <= String(p_before)) && ((p.image_phashes ?? []) as string[]).some((h) => (p_hashes as string[]).some((x) => distance(h, x) <= 5))).map((p) => p.id),
     finish_photo_check: ({ p_id, p_duplicate }) => {
       const p = tables.properties.find((x) => x.id === p_id) as Row
       p.photos_state = 'lista'; p.possible_duplicate_of ??= p_duplicate

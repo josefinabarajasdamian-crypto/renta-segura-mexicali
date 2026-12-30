@@ -22,9 +22,21 @@ st() { q "select photos_state||'/'||coalesce(image_phashes,'{}')::text from prop
 $P -c "insert into apify_extraction_config (actor_id,input,cron,timezone,app_url) values ('a','{\"resultsLimit\":9,\"onlyPostsNewerThan\":\"1 day\"}','0 0 * * *','America/Tijuana','https://app.test')" 2>/dev/null
 add ya "{$U/1.jpg,$U/2.jpg}" "'apify_facebook'" false "{$A,$B}"; add dispar "{$U/3.jpg,$U/4.jpg}" "'apify_facebook'" false "{$A}"; add nunca "{$U/5.jpg}" "'apify_facebook'"; add sinfotos "{}"
 VIEW="select md5(pg_get_viewdef('fb_post_outcomes'::regclass)||pg_get_functiondef('fb_group_performance(int)'::regprocedure)||pg_get_functiondef('fire_extraction_tick()'::regprocedure)||pg_get_functiondef('extraction_tick_reason()'::regprocedure)||(select string_agg(c::text,'') from apify_extraction_config c))"
-ROWS="select md5(string_agg((to_jsonb(p)-'image_phashes'-'photos_state')::text,'' order by id)) from properties p"
+ROWS="select md5(string_agg((to_jsonb(p)-'photos_state')::text,'' order by id)) from properties p"
 B1=$(q "$VIEW"); B2=$(q "$ROWS"); for _ in 1 2; do $P -f $NEW 2>/dev/null; done; ok "migración aplicada dos veces"
 eq "$(q "$VIEW")$(q "$ROWS")" "$B1$B2" "ni el planificador ni los datos de las propiedades cambian"
+# --- En espera: nada cambia para el piloto ---
+eq "$(s "select count(*) from claim_image_fingerprints(50)")" 3 "las antiguas quedan en cola desde el primer día"
+s "select save_image_fingerprints('[{\"url\":\"$U/5.jpg\",\"hash\":\"$C\"}]')" >/dev/null
+eq "$(q "$VIEW")$(q "$ROWS")" "$B1$B2" "calcular huellas no modifica ni una propiedad"
+eq "$(s "select count(*) from similar_photo_properties('{$A}')")" 0 "ni cambia cómo se buscan repetidas"
+add espera "{$U/1.jpg,$U/60.jpg}" "'apify_facebook'" true "{$A,$C}"; add espera2 "{$U/61.jpg}" "'captura_facebook'"
+eq "$(st espera)|$(st espera2)" "lista/{$A,$C}|lista/{}" "lo nuevo se guarda igual que antes"
+eq "$(q "select count(*) from image_fingerprints where url in ('$U/60.jpg','$U/61.jpg') and status='pendiente'")" 2 "pero sus fotos sí entran en cola"
+$P -c "update properties set image_phashes='{$B}' where title='nunca'"; eq "$(st nunca)" "lista/{$B}" "y el código de siempre puede escribir las suyas"
+if s "select release_photo_rules()" >/dev/null 2>&1; then fail "el servidor pudo activarlas"; fi; ok "ni el servidor puede terminar la espera"
+$P -c "delete from properties where title like 'espera%'" -c "delete from image_fingerprints where url in ('$U/5.jpg','$U/60.jpg','$U/61.jpg')" -c "insert into image_fingerprints (url) values ('$U/5.jpg')" -c "update image_fingerprints set attempts=0, next_attempt_at=now()"
+q "select release_photo_rules()" >/dev/null; $P -f $NEW 2>/dev/null; eq "$(q "select photo_rules_enabled()")" t "activadas, volver a aplicar la migración no las apaga"
 eq "$(st ya)" "lista/{$A,$B}" "conserva las huellas que ya existían"
 eq "$(st dispar)|$(st nunca)|$(st sinfotos)" "pendiente/{}|pendiente/{}|lista/{}" "sin huella, o sin saber de qué foto era, queda en cola"
 
@@ -82,7 +94,7 @@ fin nunca "{$C}" >/dev/null; fin dispar "{$C}" >/dev/null; eq "$(q "select photo
 $P -c "create schema net; create table net.sent (url text, body jsonb); create function net.http_post(url text, body jsonb, headers jsonb, timeout_milliseconds int) returns bigint language sql as 'insert into net.sent values (url, body); select 1::bigint'"
 add otra "{$U/50.jpg}"; eq "$(q "select fire_photo_tick()")$(q "select url from net.sent")" "thttps://app.test/api/cron/photos" "con pendientes llama a su propia ruta"
 T=$(q "select body->>'token' from net.sent"); eq "$(s "select consume_extraction_tick('$T')")$(s "select coalesce(consume_extraction_tick('$T'),'-')")" "fotos-" "con un pase de un solo uso, que no sirve para extraer"
-for r in anon authenticated; do for x in "select * from image_fingerprints" "select claim_image_fingerprints(1)" "select save_image_fingerprints('[]')" "select similar_photo_properties('{}')" "select finish_photo_check(gen_random_uuid(),'{}')" "select fire_photo_tick()" "select photo_work_waiting()"; do
+for r in anon authenticated; do for x in "select * from image_fingerprints" "select claim_image_fingerprints(1)" "select save_image_fingerprints('[]')" "select similar_photo_properties('{}')" "select finish_photo_check(gen_random_uuid(),'{}')" "select fire_photo_tick()" "select photo_work_waiting()" "select release_photo_rules()" "select photo_rules_enabled()"; do
   if $P -c "set role $r; $x" >/dev/null 2>&1; then fail "$r pudo: $x"; fi; done; ok "$r sin acceso"; done
 if s "update image_fingerprints set hash=null" >/dev/null 2>&1; then fail "escritura directa"; fi; ok "ni el servidor escribe el registro sin pasar por sus funciones"
 echo "SQL fotos: todas las pruebas pasaron"
