@@ -1,8 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { measureAccuracy, MIN_SAMPLE, type EventKind, type PublicationEvent } from '../lib/publication/accuracy.ts'
-import { evaluateListing, REASONS, type Listing, type Reason } from '../lib/publication/quality.ts'
-import { autoPublishReady, MAX_AUTO_PER_RUN, reviewDrafts } from '../lib/publication/service.ts'
+import { evaluateListing, REASONS, RULES_VERSION, type Listing, type Reason } from '../lib/publication/quality.ts'
+import { afterClassification, CARDS_PER_BATCH, MAX_AUTO_PER_RUN, reviewDrafts, saveEvaluations } from '../lib/publication/service.ts'
 
 const NOW = Date.parse('2026-12-29T18:00:00Z')
 const ago = (days: number) => new Date(NOW - days * 86_400_000).toISOString()
@@ -79,75 +78,100 @@ test('LÍMITE CONOCIDO: una fecha vieja impresa en la foto no se detecta sin lee
   assert.equal(run({ whatsapp: '', description: 'Se renta casa. 3 recámaras, sala, cocina, comedor, baño y medio. Espacio para 2 vehículos.' }).ready, true)
 })
 
-const event = (id: number, property_id: string, kind: EventKind, ready: boolean | null = null, rules_version: number | null = ready === null ? null : 1): PublicationEvent => ({ id, property_id, kind, ready, rules_version })
-
-test('la precisión compara cada decisión con la recomendación anterior a ella', () => {
-  const a = measureAccuracy([
-    event(1, 'a', 'recomendacion', true), event(2, 'a', 'aprobacion_individual'),
-    event(3, 'b', 'recomendacion', false), event(4, 'b', 'recomendacion', true), event(5, 'b', 'descarte'),
-    event(6, 'c', 'recomendacion', false), event(7, 'c', 'aprobacion_individual'),
-    event(8, 'd', 'recomendacion', true), event(9, 'd', 'aprobacion_bloque'),
-    event(10, 'e', 'descarte'), event(11, 'e', 'recomendacion', true),
-    event(12, 'f', 'recomendacion', true), event(13, 'f', 'aprobacion_automatica'), event(14, 'f', 'reversion'),
-    event(15, 'g', 'aprobacion_sin_origen'), event(16, 'h', 'recomendacion', false), event(17, 'h', 'descarte'),
-  ].reverse(), 1)
-  assert.deepEqual(a.individual, { compared: 4, right: 1, wrong: 1, missed: 1, precision: 0.5 })
-  assert.deepEqual(a.bulk, { compared: 1, right: 1, wrong: 0, missed: 0, precision: 1 })
-  assert.deepEqual([a.withoutRecommendation, a.automatic, a.reverted, a.enough], [1, 1, 1, false])
-})
-
-test('sin muestra no hay precisión, y las reglas anteriores no cuentan', () => {
-  assert.equal(measureAccuracy([], 1).individual.precision, null)
-  assert.equal(measureAccuracy([event(1, 'a', 'recomendacion', true, 1), event(2, 'a', 'aprobacion_individual')], 2).individual.precision, null)
-  const many = Array.from({ length: MIN_SAMPLE }, (_, i) => [event(i * 2, `p${i}`, 'recomendacion', true), event(i * 2 + 1, `p${i}`, 'aprobacion_individual')]).flat()
-  assert.equal(measureAccuracy(many, 1).enough, true)
-  assert.equal(measureAccuracy(many.map((e) => (e.kind === 'aprobacion_individual' ? { ...e, kind: 'aprobacion_bloque' as const } : e)), 1).enough, false, 'aprobar en bloque no es haberla visto')
-})
-
 type Call = { fn: string; args: Record<string, unknown> }
-function fakeAdmin(properties: unknown[], enabled: boolean, events: PublicationEvent[] = []) {
+type Fake = { enabled?: boolean; events?: unknown[]; staleTimes?: number }
+function fakeAdmin(properties: Array<Record<string, unknown>>, { enabled = false, events = [], staleTimes = 0 }: Fake = {}) {
   const calls: Call[] = []
-  const tables: Record<string, unknown[]> = { properties, publication_events: events }
+  const tables: Record<string, unknown[]> = { properties, publication_events: events, publication_checks: properties.map((p) => ({ property_id: p.id, fingerprint: `f-${p.id}` })) }
+  const answers: Record<string, () => unknown> = {
+    catalog_version: () => `v${calls.length}`,
+    record_recommendations: () => (staleTimes-- > 0 ? null : 1),
+    publication_accuracy: () => ({}),
+    auto_publication_blocker: () => 'piloto',
+    auto_publish_property: () => true,
+    save_evaluations: () => [{ ready: true, verdict: 'correcta' }, { ready: true, verdict: 'revisar' }, { ready: false, verdict: 'incorrecta' }],
+  }
   const client = {
     from: (table: string) => ({
       select: () => ({
-        maybeSingle: async () => ({ data: { auto_enabled: enabled, min_score: 80 }, error: null }),
+        maybeSingle: async () => ({ data: { auto_enabled: enabled, min_score: 80, min_sample: 60, min_precision: '0.95' }, error: null }),
         order: () => ({ range: async (a: number, b: number) => ({ data: tables[table].slice(a, b + 1), error: null }) }),
       }),
     }),
-    rpc: async (fn: string, args: Record<string, unknown> = {}) => { calls.push({ fn, args }); return { data: fn === 'auto_publish_property' ? true : fn === 'auto_publication_blocker' ? 'piloto' : 0, error: null } },
+    rpc: async (fn: string, args: Record<string, unknown> = {}) => { calls.push({ fn, args }); return { data: answers[fn](), error: null } },
   }
-  return { client: client as never, calls }
+  return { client: client as never, calls, names: () => calls.map((c) => c.fn) }
 }
-const fresh = (id: string, over = {}) => ({ ...good, id, zone: `Colonia ${id}`, whatsapp: '', price: 3000 + Number(id.slice(1)) * 500, posted_at: new Date().toISOString(), created_at: new Date().toISOString(), image_phashes: null, images: [], description: `Texto propio ${id}`, needs_review: true, source: 'apify_facebook', ...over })
+const today = () => new Date().toISOString()
+const draft = (over: Record<string, unknown> = {}) => ({ ...good, posted_at: today(), created_at: today(), needs_review: true, source: 'apify_facebook', ...over })
+/** Propiedades completas y claramente distintas entre sí. */
+const readyDrafts = (n: number) => Array.from({ length: n }, (_, i) => draft({
+  id: `x${String(i).padStart(2, '0')}`, zone: `Barrio${i} Norte`, whatsapp: '', price: 5000 + i * 700, description: `${good.description} ${'abcdefghijklmnopqrstuvwxyz'[i].repeat(5)}`,
+  image_phashes: [`${(i + 1).toString(16).repeat(16).slice(0, 16)}`, `${((i * 7 + 3) % 16).toString(16)}${(i % 16).toString(16)}`.repeat(8)],
+}))
+const doubtfulDrafts = (n: number) => Array.from({ length: n }, (_, i) => draft({ id: `a${String(i).padStart(2, '0')}`, zone: `Colonia${i} Sur`, whatsapp: '', price: 3000 + i * 500, images: [], image_phashes: null, description: `Texto propio número ${i}` }))
 
 test('simular anota la recomendación y nunca publica', async () => {
-  const draft = { ...good, posted_at: new Date().toISOString(), needs_review: true, source: 'apify_facebook' }
-  const { client, calls } = fakeAdmin([draft, fresh('p1')], true)
+  const { client, names } = fakeAdmin([draft(), ...doubtfulDrafts(1)], { enabled: true })
   const r = await reviewDrafts(client)
-  assert.deepEqual([r.ready.map((i) => i.id), r.exceptions.map((i) => i.id)], [['a'], ['p1']])
-  assert.deepEqual(calls.map((c) => c.fn), ['record_recommendations', 'auto_publication_blocker'])
-  const look = fakeAdmin([draft], false)
-  await reviewDrafts(look.client, { record: false })
-  assert.deepEqual(look.calls.map((c) => c.fn), ['auto_publication_blocker'], 'en vista previa no escribe')
+  assert.deepEqual([r.ready.map((i) => i.id), r.exceptions.map((i) => i.id)], [['a'], ['a00']])
+  assert.deepEqual(names(), ['catalog_version', 'record_recommendations', 'publication_accuracy', 'auto_publication_blocker'])
+  const look = fakeAdmin([draft()])
+  assert.deepEqual((await reviewDrafts(look.client, { record: false })).cards, [])
+  assert.deepEqual(look.names(), ['publication_accuracy', 'auto_publication_blocker'], 'en vista previa no escribe')
 })
 
-test('apagada no evalúa ni escribe; encendida respeta el tope', async () => {
-  const drafts = Array.from({ length: MAX_AUTO_PER_RUN + 5 }, (_, i) => ({ ...good, id: `x${i}`, zone: `Barrio${i} Norte`, whatsapp: '', price: 5000 + i * 700, description: `${good.description} ${'abcdefghijklmnopqrst'[i].repeat(5)}`, image_phashes: [`${(i + 1).toString(16).repeat(16).slice(0, 16)}`, `${((i * 7 + 3) % 16).toString(16)}${(i % 16).toString(16)}`.repeat(8)], posted_at: new Date().toISOString(), needs_review: true, source: 'apify_facebook' }))
-  const off = fakeAdmin(drafts, false)
-  assert.equal(await autoPublishReady(off.client), 0)
-  assert.equal(off.calls.length, 0)
-  const on = fakeAdmin([...drafts, fresh('p1')], true)
-  const ready = (await reviewDrafts(fakeAdmin(drafts, true).client)).ready.length
-  const published = await autoPublishReady(on.client)
-  assert.equal(published, Math.min(MAX_AUTO_PER_RUN, ready))
-  assert.ok(published > 0)
-  assert.ok(on.calls.every((c) => c.args.p_id !== 'p1'))
+test('las tarjetas mezclan recomendadas y dudosas sin decir cuál es cuál', async () => {
+  const ready = readyDrafts(8); const doubtful = doubtfulDrafts(9)
+  const r = await reviewDrafts(fakeAdmin([...ready, ...doubtful]).client)
+  const isReady = new Set(r.ready.map((i) => i.id))
+  assert.equal(r.cards.length, CARDS_PER_BATCH)
+  assert.equal(r.unevaluated, 17)
+  assert.equal(r.cards.filter((c) => isReady.has(c.id)).length, 5)
+  for (const secret of ['ready', 'score', 'reasons', 'checks', 'twinTitle', 'import_flags']) assert.ok(!(secret in r.cards[0]), secret)
+  assert.deepEqual(r.cards.map((c) => c.id), r.cards.map((c) => c.id).sort(), 'el orden no agrupa por recomendación')
+  assert.equal((await reviewDrafts(fakeAdmin(doubtful).client)).cards.length, 9, 'sin recomendadas, se evalúan las dudosas')
+  assert.equal((await reviewDrafts(fakeAdmin(readyDrafts(12)).client)).cards.length, 10)
+})
+
+test('lo ya evaluado no se vuelve a pedir, salvo que cambie el anuncio o las reglas', async () => {
+  const cards = async (over: Record<string, unknown>) => (await reviewDrafts(fakeAdmin([draft()], { events: [{ id: 1, property_id: 'a', kind: 'evaluacion', fingerprint: 'f-a', rules_version: RULES_VERSION, ...over }] }).client)).cards.length
+  assert.equal(await cards({}), 0)
+  assert.equal(await cards({ fingerprint: 'otra' }), 1)
+  assert.equal(await cards({ rules_version: RULES_VERSION - 1 }), 1)
+  assert.equal(await cards({ kind: 'recomendacion' }), 1)
+})
+
+test('guardar dice en cuántas coincidió y cuántas cambiaron', async () => {
+  const rows = Array.from({ length: 4 }, (_, i) => ({ property_id: `${i}`, verdict: 'correcta' as const, fingerprint: 'f' }))
+  assert.deepEqual(await saveEvaluations(fakeAdmin([]).client, rows, 'yo', 'b'), { saved: 3, agreed: 2, changed: 1 })
+})
+
+test('al terminar de clasificar se anota sola; publicar exige permiso, interruptor y respeta el tope', async () => {
+  const drafts = [...readyDrafts(MAX_AUTO_PER_RUN + 3), ...doubtfulDrafts(1)]
+  const off = fakeAdmin(drafts)
+  assert.equal(await afterClassification(off.client, { publish: true }), 0)
+  assert.deepEqual(off.names(), ['catalog_version', 'record_recommendations'])
+  const manual = fakeAdmin(drafts, { enabled: true })
+  assert.equal(await afterClassification(manual.client), 0, 'solo el reloj publica')
+  const on = fakeAdmin(drafts, { enabled: true })
+  assert.equal(await afterClassification(on.client, { publish: true }), MAX_AUTO_PER_RUN)
+  assert.ok(on.calls.every((c) => c.args.p_id !== 'a00'))
+  assert.ok(on.calls.filter((c) => c.fn === 'auto_publish_property').every((c) => c.args.p_rules === RULES_VERSION))
+})
+
+test('si el catálogo cambia a media evaluación se repite una vez, y si sigue cambiando no publica', async () => {
+  const once = fakeAdmin([draft()], { enabled: true, staleTimes: 1 })
+  assert.equal(await afterClassification(once.client, { publish: true }), 1)
+  assert.equal(once.names().filter((n) => n === 'record_recommendations').length, 2)
+  const always = fakeAdmin([draft()], { enabled: true, staleTimes: 9 })
+  assert.equal(await afterClassification(always.client, { publish: true }), 0)
+  assert.equal(always.names().filter((n) => n === 'record_recommendations').length, 2)
+  assert.deepEqual((await reviewDrafts(fakeAdmin([draft()], { staleTimes: 9 }).client)).cards, [], 'ni pide evaluar algo sin anotar')
 })
 
 test('lee más de 1000 propiedades: la repetida puede estar al final', async () => {
-  const draft = { ...good, posted_at: new Date().toISOString(), needs_review: true, source: 'apify_facebook' }
-  const filler = Array.from({ length: 1005 }, (_, i) => ({ ...fresh(`p${i}`), needs_review: false }))
-  const r = await reviewDrafts(fakeAdmin([draft, ...filler, { ...draft, id: 'gemela', needs_review: false }], false).client)
+  const filler = Array.from({ length: 1005 }, (_, i) => draft({ id: `p${i}`, zone: `Colonia ${i}`, whatsapp: '', price: 3000 + i * 500, images: [], image_phashes: null, description: `Texto propio ${i}`, needs_review: false }))
+  const r = await reviewDrafts(fakeAdmin([draft(), ...filler, draft({ id: 'gemela', needs_review: false })]).client)
   assert.equal(r.exceptions.find((i) => i.id === 'a')?.twin, 'gemela')
 })

@@ -4,9 +4,9 @@ import { useCallback, useEffect, useState } from 'react'
 import { ChevronDown, Loader2, ShieldCheck, Undo2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { apiFetchJson } from '@/lib/client-fetch'
-import type { Score } from '@/lib/publication/accuracy'
-import { REASONS } from '@/lib/publication/quality'
-import type { PublicationReview as Review, ReviewItem } from '@/lib/publication/service'
+import { QuickReview } from '@/components/dashboard/quick-review'
+import { REASONS, type Reason } from '@/lib/publication/quality'
+import type { PublicationReview as Review, ReviewItem, Score, Verdict } from '@/lib/publication/service'
 import { cn } from '@/lib/utils'
 
 const post = <T,>(body: Record<string, unknown>) =>
@@ -38,10 +38,31 @@ function Item({ item }: { item: ReviewItem }) {
   )
 }
 
-function accuracyLine(label: string, s: Score) {
-  if (s.compared === 0) return `${label}: sin decisiones que comparar.`
-  const measured = s.precision === null ? 'ninguna estaba recomendada' : `acertó ${s.right} de ${s.right + s.wrong} recomendadas (${Math.round(s.precision * 100)}%)`
-  return `${label}: ${measured}${s.missed > 0 ? `; aprobaste ${s.missed} que mandaba a revisión` : ''}.`
+const percent = (n: number) => `${Math.floor(n * 100)} %`
+
+function Accuracy({ data }: { data: Review }) {
+  const { evaluations: e, individual, bulk, missedReasons } = data.accuracy
+  const { minSample, minPrecision } = data.automatic
+  const judged = e.right + e.wrong
+  const line = (label: string, s: Score) => s.precision !== null && <p>{label}: coincidió en {s.right} de {s.right + s.wrong}. No cuenta para encenderla.</p>
+  const reasons = Object.entries(missedReasons) as Array<[Reason, number]>
+  return (
+    <div className="space-y-1 text-xs text-muted-foreground">
+      <h3 className="font-semibold uppercase tracking-wide">Precisión</h3>
+      <p>
+        {e.precision === null ? 'Todavía sin recomendadas evaluadas.' : `Acertó ${e.right} de ${judged} recomendadas (${percent(e.precision)}).`}{' '}
+        {judged < 30 ? `Evaluación inicial: ${judged} de 30.` : `Para poder encenderla: ${judged} de ${minSample} propiedades distintas y ${percent(minPrecision)} o más.`}
+      </p>
+      {e.missed + e.held > 0 && (
+        <p>
+          De {e.missed + e.held} dudosas que evaluaste, {e.missed} eran válidas y se estarían quedando fuera
+          {reasons.length > 0 && ` (${reasons.sort((a, b) => b[1] - a[1]).map(([r, n]) => `${REASONS[r] ?? r}: ${n}`).join('; ')})`}.
+        </p>
+      )}
+      {line('Aprobadas o descartadas una por una', individual)}
+      {line('Aprobadas en bloque', bulk)}
+    </div>
+  )
 }
 
 /** Qué publicaría el sistema por sí solo. No publica: la decisión sigue siendo del operador. */
@@ -50,8 +71,7 @@ export function PublicationReview({ pending, onNotify }: { pending: number; onNo
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
 
-  // Al abrir la página, para que la recomendación quede anotada antes de cada decisión, y
-  // al cambiar los pendientes (con pausa: publicar varias cambia el número muchas veces).
+  // Al abrir la página y al cambiar los pendientes (con pausa: publicar varias cambia el número muchas veces).
   const load = useCallback(() => post<Review>({ action: 'evaluar' }).then(setData).catch(() => setData(null)), [])
   useEffect(() => {
     const timer = setTimeout(() => void load(), 800)
@@ -71,6 +91,18 @@ export function PublicationReview({ pending, onNotify }: { pending: number; onNo
     }
   }
 
+  async function save(rows: Array<{ property_id: string; verdict: Verdict; fingerprint: string }>, batch: string): Promise<boolean> {
+    try {
+      const r = await post<{ saved: number; agreed: number; changed: number }>({ action: 'guardar', rows, batch })
+      onNotify(`${r.saved} guardada(s); el sistema coincidió en ${r.agreed}${r.changed > 0 ? `. ${r.changed} cambiaron mientras tanto y se vuelven a mostrar` : ''}`)
+      await load()
+      return true
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'No se pudo guardar')
+      return false
+    }
+  }
+
   if (!data) return null
   const { enabled, blocker } = data.automatic
 
@@ -79,23 +111,27 @@ export function PublicationReview({ pending, onNotify }: { pending: number; onNo
       <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="flex w-full items-center gap-2 px-4 py-3 text-left">
         <ShieldCheck className="size-4 text-primary" />
         <span className="flex-1 text-sm font-semibold text-foreground">
-          Publicación automática ({enabled ? 'encendida' : 'simulación'}): {data.ready.length} lista(s), {data.exceptions.length} por revisar
+          Revisión rápida: {data.unevaluated} por evaluar
         </span>
         <ChevronDown className={cn('size-4 text-muted-foreground transition-transform', open && 'rotate-180')} />
       </button>
       {open && (
         <div className="space-y-4 border-t border-border px-4 py-4">
-          {!enabled && <p className="text-xs text-muted-foreground">Esto es lo que el sistema publicaría por sí solo. No publica nada: apruébalas abajo, como siempre.</p>}
+          <QuickReview cards={data.cards} unevaluated={data.unevaluated} onSave={save} />
 
-          <div className="space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Listas para publicar ({data.ready.length})</h3>
-            {data.ready.length === 0 && <p className="text-sm text-muted-foreground">Ninguna cumple todo por ahora.</p>}
-            {data.ready.map((i) => <Item key={i.id} item={i} />)}
-          </div>
+          {/* Cerrada a propósito: verla antes de evaluar influye en la opinión. */}
+          <details>
+            <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-muted-foreground">Lo que publicaría el sistema ({data.ready.length})</summary>
+            <div className="mt-2 space-y-2">
+              <p className="text-xs text-muted-foreground">Mejor evalúa antes de mirar. {!enabled && 'Es una simulación: no publica nada.'}</p>
+              {data.ready.length === 0 && <p className="text-sm text-muted-foreground">Ninguna cumple todo por ahora.</p>}
+              {data.ready.map((i) => <Item key={i.id} item={i} />)}
+            </div>
+          </details>
 
           {data.exceptions.length > 0 && (
             <details>
-              <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-muted-foreground">Requieren revisión ({data.exceptions.length})</summary>
+              <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-muted-foreground">Lo que mandaría a revisión ({data.exceptions.length})</summary>
               <div className="mt-2 space-y-2">{data.exceptions.map((i) => <Item key={i.id} item={i} />)}</div>
             </details>
           )}
@@ -115,12 +151,7 @@ export function PublicationReview({ pending, onNotify }: { pending: number; onNo
             </div>
           )}
 
-          <div className="space-y-1 text-xs text-muted-foreground">
-            <h3 className="font-semibold uppercase tracking-wide">Precisión frente a tus decisiones</h3>
-            <p>{accuracyLine('Una por una', data.accuracy.individual)}</p>
-            <p>{accuracyLine('En bloque', data.accuracy.bulk)}</p>
-            {!data.accuracy.enough && <p>Muestra insuficiente: hacen falta al menos 30 recomendadas y decididas una por una.</p>}
-          </div>
+          <Accuracy data={data} />
 
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" disabled={busy !== null || (!enabled && blocker !== null)}

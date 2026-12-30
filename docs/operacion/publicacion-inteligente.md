@@ -19,20 +19,40 @@ También quedan siempre pendientes: las recuperadas, las que se retiraron antes,
 
 **Repetidas:** se compara con todo el catálogo, incluidas vencidas y otros borradores, con el comparador de siempre. Si otra propiedad vigente de la misma colonia tiene precio parecido y faltan fotos para distinguirlas, decide una persona.
 
-## Quién decidió
+## Cuándo se recomienda
 
-`publication_events` solo se agrega y no se puede borrar: `recomendacion`, `aprobacion_individual`, `aprobacion_bloque`, `aprobacion_automatica`, `aprobacion_sin_origen` (hecha fuera del panel), `descarte` y `reversion`.
+Al terminar cada clasificación (aviso de Apify, reloj o «Procesar pendientes»), después de responder y sin que nadie abra el panel. Si falla, la extracción no se entera. Cada recomendación guarda la versión de reglas y una huella del anuncio; si el catálogo cambia a media evaluación, no se anota y se repite.
 
-La **precisión** compara cada decisión con lo que el sistema recomendaba antes de ella, por versión de reglas. Cuenta aparte lo aprobado en bloque, porque no prueba que alguien lo revisara. Con menos de 30 recomendadas y decididas una por una, el panel avisa que la muestra no alcanza.
+## Revisión rápida
+
+Diez tarjetas por tanda, con todas las fotos y tres respuestas a «¿la publicarías tal como está?»: correcta, revisar o incorrecta. Se guardan juntas y se registran una por una. **No publica ni descarta.**
+
+- **A ciegas:** la tarjeta no dice qué recomendó el sistema ni sus motivos; si lo dijera, la opinión no sería independiente. Al guardar se informa en cuántas coincidió.
+- **Mitad recomendadas y mitad dudosas**, empezando por las dudosas más cercanas a pasar. Así se ve qué válidas se están quedando fuera y por qué regla. No es una muestra al azar: sirve para corregir reglas, no para estimar un porcentaje general.
+- Si el anuncio cambió desde que se mostró, esa evaluación no se guarda y la tarjeta vuelve.
+
+## Cómo se mide la precisión
+
+La calcula la base (`publication_accuracy()`), con las reglas vigentes: aciertos ÷ recomendadas evaluadas.
+
+- **Cada propiedad cuenta una vez**, con su última evaluación. Aprobarla o descartarla después no la suma de nuevo.
+- «Revisar» o «incorrecta» en una recomendada es un error del sistema. También lo es retirar algo que publicó.
+- Las aprobaciones y descartes de siempre se muestran aparte y no cuentan como evidencia: pudieron hacerse viendo la recomendación o en bloque.
+- Al cambiar las reglas (`RULES_VERSION`) se empieza de cero.
+
+`publication_events` solo se agrega y no se puede borrar: `recomendacion`, `evaluacion`, `aprobacion_individual`, `aprobacion_bloque`, `aprobacion_automatica`, `aprobacion_sin_origen` (hecha fuera del panel), `descarte` y `reversion`.
 
 ## Encender la publicación automática
 
-La base lo rechaza hasta que se cumplan las dos condiciones:
+Siempre la enciende una persona, y la base lo rechaza hasta que se cumpla todo:
 
 1. terminó el piloto de extracción (`pilot_ended_at`);
-2. `learning_separated = true`. Hoy el planificador cuenta como aprobada cualquier propiedad publicada; sin separarlo, el sistema aprendería de sus propias decisiones. Lo cambiará la migración que haga esa separación.
+2. `learning_separated = true`. Hoy el planificador cuenta como aprobada cualquier propiedad publicada; sin separarlo, el sistema aprendería de sus propias decisiones. Lo cambiará la migración que haga esa separación;
+3. **60 propiedades distintas** recomendadas y evaluadas, con **95 % o más** de acierto. Las primeras 30 son una evaluación inicial. 60 aciertos sin error permiten afirmar, con 95 % de confianza, que se equivoca en menos de 5 de cada 100; con 30, solo en menos de 10. Nunca garantiza cero errores.
 
-Encendida, corre después de vaciar la cola en el ciclo de cada hora, con un máximo de 10 por ciclo. La base vuelve a comprobar cada propiedad en el momento de publicarla. Apagarla surte efecto al instante.
+Si después deja de cumplirse algo, por ejemplo baja la precisión, deja de publicar aunque siga encendida.
+
+Encendida, corre en el ciclo de cada hora, con un máximo de 10. En el instante de publicar cada propiedad la base exige: mismas condiciones de arriba, reglas vigentes, comprobación de hace menos de 15 minutos, anuncio idéntico al evaluado, **ninguna propiedad nueva o modificada en todo el catálogo** desde que se buscaron repetidas y que nadie la haya señalado. Si algo no coincide, no publica y se vuelve a evaluar en el ciclo siguiente.
 
 **Revertir:** el panel lista lo que publicó el sistema. Revertir lo quita del sitio y lo devuelve a pendientes sin borrar nada; no se vuelve a publicar solo.
 
